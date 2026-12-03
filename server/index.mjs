@@ -291,11 +291,23 @@ const server = http.createServer(async (request, response) => {
       if (request.method === 'POST' && segments[3] === 'test') {
         return sendJson(response, 200, await runtime.testNode(nodeId));
       }
+      if (request.method === 'POST' && segments[3] === 'speedtest' && segments.length === 4) {
+        const options = await readBody(request);
+        if (!options || typeof options !== 'object' || Array.isArray(options))
+          return sendJson(response, 400, { error: 'Invalid speed test options.' });
+        const client = new AbortController();
+        if (response.destroyed) return;
+        response.once('close', () => client.abort());
+        const result = await runtime.measureSpeed(nodeId, options, client.signal);
+        if (!response.destroyed) sendJson(response, 200, result);
+        return;
+      }
     }
     return sendJson(response, 404, { error: 'Endpoint not found.' });
   } catch (error) {
+    if (response.destroyed) return;
     const message = error instanceof Error ? error.message : 'Unknown error';
-    const status = /不存在|not found/i.test(message)
+    const status = error?.statusCode === 409 ? 409 : /不存在|not found/i.test(message)
       ? 404
       : /占用|无效|请输入|必须|至少|支持|格式|限制|缺少|没有找到|无法识别|configuration rejected|invalid|require|must|at least|supported|limit|missing|recognize|already (in use|used)|EADDRINUSE|exceeds/i.test(
             message,

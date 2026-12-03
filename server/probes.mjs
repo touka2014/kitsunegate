@@ -64,7 +64,7 @@ function readBytes(socket, count) {
   });
 }
 
-async function negotiateSocks(socket, host, port) {
+export async function negotiateSocks(socket, host, port) {
   socket.write(Buffer.from([5, 1, 0]));
   const greeting = await readBytes(socket, 2);
   if (greeting[0] !== 5 || greeting[1] !== 0)

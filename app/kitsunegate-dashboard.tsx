@@ -62,6 +62,7 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Toaster, toast } from '@/components/ui/toast';
 import { cn } from '@/lib/utils';
+import { NodeSpeedDialog, type SpeedReport } from './node-speed-dialog';
 import {
   UI_LANGUAGES,
   translateUiText,
@@ -484,6 +485,7 @@ export default function KitsuneGateDashboard() {
   const [editNodeId, setEditNodeId] = useState<string | null>(null);
   const [editNodeOpen, setEditNodeOpen] = useState(false);
   const [checkOpen, setCheckOpen] = useState(false);
+  const [speedNode, setSpeedNode] = useState<ProxyNode | null>(null);
   const [checkRunning, setCheckRunning] = useState(false);
   const [checkTitle, setCheckTitle] = useState('节点健康检测');
   const [checkReports, setCheckReports] = useState<ProbeReport[]>([]);
@@ -963,6 +965,7 @@ export default function KitsuneGateDashboard() {
               busy={busy}
               onEdit={(node) => void openEditNode(node)}
               onTest={(node) => void testNode(node)}
+              onSpeed={setSpeedNode}
               onToggle={(node) =>
                 void mutate(
                   `node-toggle-${node.id}`,
@@ -1105,6 +1108,8 @@ export default function KitsuneGateDashboard() {
                           )
                         }
                         onTest={() => void testNode(node)}
+                        onSpeed={() => setSpeedNode(node)}
+                        canMeasure={selectedGroup.enabled && node.enabled}
                         onDelete={() => {
                           if (
                             window.confirm(t(`确定删除节点“${node.name}”吗？`))
@@ -1213,6 +1218,17 @@ export default function KitsuneGateDashboard() {
           </DialogContent>
         </Dialog>
 
+        {speedNode && (
+          <NodeSpeedDialog
+            key={speedNode.id}
+            name={speedNode.name}
+            t={t}
+            onClose={() => setSpeedNode(null)}
+            measure={(options, signal) => api<SpeedReport>(`/nodes/${speedNode.id}/speedtest`, {
+              method: 'POST', body: JSON.stringify(options), signal,
+            })}
+          />
+        )}
         <Dialog open={editNodeOpen} onOpenChange={setEditNodeOpen}>
           <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-3xl">
             <DialogHeader>
@@ -2625,6 +2641,8 @@ function NodeRow({
   onEdit,
   onToggle,
   onTest,
+  onSpeed,
+  canMeasure,
   onDelete,
 }: {
   node: ProxyNode;
@@ -2636,6 +2654,8 @@ function NodeRow({
   onEdit: () => void;
   onToggle: () => void;
   onTest: () => void;
+  onSpeed: () => void;
+  canMeasure: boolean;
   onDelete: () => void;
 }) {
   const sourceLabel =
@@ -2691,7 +2711,7 @@ function NodeRow({
           aria-label={translateUiText('启用节点', language)}
         />
       </div>
-      <div className="mt-3 flex justify-end gap-1">
+      <div className="mt-3 flex flex-wrap justify-end gap-1">
         <Button
           variant="ghost"
           size="sm"
@@ -2704,6 +2724,10 @@ function NodeRow({
         <Button variant="ghost" size="sm" onClick={onTest}>
           <Play />
           真实检测
+        </Button>
+        <Button variant="ghost" size="sm" disabled={!canMeasure} onClick={onSpeed}>
+          <Gauge />
+          节点测速
         </Button>
         <Button
           variant="ghost"
@@ -2724,12 +2748,14 @@ function NodesTable({
   busy,
   onEdit,
   onTest,
+  onSpeed,
   onToggle,
 }: {
   rows: { node: ProxyNode; group: ProxyGroup }[];
   busy: string | null;
   onEdit: (node: ProxyNode) => void;
   onTest: (node: ProxyNode) => void;
+  onSpeed: (node: ProxyNode) => void;
   onToggle: (node: ProxyNode) => void;
 }) {
   return (
@@ -2797,6 +2823,11 @@ function NodesTable({
               >
                 <Play />
                 <span className="sr-only">真实检测</span>
+              </Button>
+              <Button size="sm" variant="ghost" disabled={!group.enabled || !node.enabled}
+                onClick={() => onSpeed(node)}>
+                <Gauge />
+                节点测速
               </Button>
               <Switch
                 checked={node.enabled}

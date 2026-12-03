@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import { probeThroughNode } from './probes.mjs';
+import { measureNodeSpeed, speedOptions } from './speedtest.mjs';
 import {
   alive,
   discard,
@@ -110,6 +111,10 @@ class RelayRuntime {
     this.selectedByGroup = new Map();
     this.groupTests = new Map();
     this.nodeTests = new Map();
+    this.speedQueue = Promise.resolve();
+    this.speedCooldowns = new Map();
+    this.speedNodes = new Set();
+    this.speedGeneration = new AbortController();
     this.haproxyVersion = null;
     this.useHAProxy = false;
     this.lastMetricsErrorAt = 0;
@@ -191,6 +196,7 @@ class RelayRuntime {
   }
 
   async stop() {
+    this.speedGeneration.abort(new Error('Proxy runtime stopped.'));
     clearInterval(this.healthTimer);
     clearInterval(this.sampleTimer);
     clearInterval(this.cleanupTimer);
@@ -303,6 +309,7 @@ class RelayRuntime {
       log: (source, line) => this.writeLog(source, logLevel(line), line),
       onExit: (generation, source, code) => {
         if (this.generation === generation && !this.stopping) {
+          this.speedGeneration.abort(new Error('Proxy runtime stopped.'));
           this.status = 'error';
           this.lastError = source + ' exited with code ' + code;
           this.writeLog(source, 'error', this.lastError);
@@ -341,6 +348,8 @@ class RelayRuntime {
       entry.group = group;
       this.servers.set(key, entry);
     }
+    this.speedGeneration.abort(new Error('Proxy configuration changed. Run the speed test again.'));
+    this.speedGeneration = new AbortController();
     this.generation = gen;
     this.groupTests.clear();
     this.nodeTests.clear();
@@ -658,6 +667,28 @@ class RelayRuntime {
         ((metrics.nodeConnections.get(a.id) ?? 0) + 1) / a.weight -
         ((metrics.nodeConnections.get(b.id) ?? 0) + 1) / b.weight,
     )[0];
+  }
+
+  async measureSpeed(id, options, clientSignal) {
+    const settings = speedOptions(options);
+    const node = getNode(id);
+    const port = this.generation?.ports.get(id);
+    if (!port || !node.enabled || !alive(this.generation.core))
+      throw Object.assign(new Error('The node has no active Xray adapter.'), { statusCode: 409 });
+    if (this.speedNodes.has(id) || this.speedNodes.size >= 4)
+      throw Object.assign(new Error('Speed test busy. Try again shortly.'), { statusCode: 409 });
+
+    const signal = AbortSignal.any([clientSignal, this.speedGeneration.signal, AbortSignal.timeout(85000)]);
+    this.speedNodes.add(id);
+    const run = this.speedQueue.then(async () => {
+      signal.throwIfAborted();
+      const measurements = await measureNodeSpeed(port, settings, signal, {
+        cooldowns: this.speedCooldowns,
+      });
+      return { nodeId: id, source: settings.source, ...measurements };
+    }).finally(() => this.speedNodes.delete(id));
+    this.speedQueue = run.catch(() => {});
+    return run;
   }
 
   async testNode(id, syncHAProxy = true, draft, knownGroup) {

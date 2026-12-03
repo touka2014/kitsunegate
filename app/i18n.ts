@@ -22,6 +22,30 @@ type LocalizedValues = [
 ];
 
 const phrases: Record<string, LocalizedValues> = {
+  节点测速: ['Speed test', '速度テスト', 'Test de débit', '속도 측정'],
+  下载测速源: ['Download source', 'ダウンロード測定先', 'Source du téléchargement', '다운로드 측정 대상'],
+  自定义下载地址: ['Custom URL', 'カスタム URL', 'URL personnalisée', '사용자 지정 URL'],
+  文件直链: ['Direct file URL', 'ファイルの直接 URL', 'URL directe du fichier', '파일 직접 URL'],
+  开始测速: ['Start speed test', '速度テストを開始', 'Lancer le test', '속도 측정 시작'],
+  '等待或测速中…': ['Speed test pending or running…', '速度テストの待機中または実行中…', 'Test en attente ou en cours…', '속도 측정 대기 또는 실행 중…'],
+  下载速度: ['Download speed', 'ダウンロード速度', 'Débit descendant', '다운로드 속도'],
+  上传速度: ['Upload speed', 'アップロード速度', 'Débit montant', '업로드 속도'],
+  空载延迟: ['Idle latency', '無負荷時の遅延', 'Latence au repos', '유휴 지연 시간'],
+  上传时延迟: ['Latency during upload', 'アップロード時の遅延', 'Latence en envoi', '업로드 중 지연 시간'],
+  上传期间未获得完整延迟样本: ['No complete latency sample during upload', 'アップロード中に遅延を測定できませんでした', 'Aucun échantillon complet pendant l’envoi', '업로드 중 완료된 지연 측정 없음'],
+  下载上限: ['Download limit', 'ダウンロード上限', 'Limite de téléchargement', '다운로드 한도'],
+  上传上限: ['Upload limit', 'アップロード上限', 'Limite d’envoi', '업로드 한도'],
+  达到时限: ['Time limit reached', '制限時間に到達', 'Durée limite atteinte', '제한 시간 도달'],
+  已到达文件末尾: ['End of file reached', 'ファイルの末尾に到達', 'Fin du fichier atteinte', '파일 끝에 도달'],
+  '采样不足 3 秒，可提高上限': ['Under 3 s. Try a larger size.', '3秒未満です。上限を上げてみてください。', 'Moins de 3 s. Essayez une taille supérieure.', '3초 미만입니다. 한도를 높여 보세요.'],
+  '采样不足 3 秒': ['Sample under 3 s', '測定時間が3秒未満', 'Mesure de moins de 3 s', '측정 시간 3초 미만'],
+  有效样本数: ['Valid samples', '有効サンプル数', 'Échantillons valides', '유효 표본 수'],
+  '下载和上传各限时 30 秒。上传和延迟通过 Cloudflare 测量。': [
+    'Each direction runs for up to 30 seconds. Upload and latency use Cloudflare.',
+    '上下各方向の測定は最大30秒です。アップロードと遅延は Cloudflare で測定します。',
+    'Chaque sens est mesuré pendant 30 secondes au maximum. L’envoi et la latence sont mesurés via Cloudflare.',
+    '다운로드와 업로드는 각각 최대 30초이며 업로드와 지연 시간은 Cloudflare로 측정합니다.',
+  ],
   'XHTTP 模式': ['XHTTP mode', 'XHTTP モード', 'Mode XHTTP', 'XHTTP 모드'],
   'XHTTP 扩展参数（JSON）': [
     'XHTTP extra settings (JSON)',
