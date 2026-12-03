@@ -62,6 +62,35 @@ export function rangeDefinition(range) {
   };
 }
 
+export function readMonitoringSettings(db) {
+  const stored = {};
+  for (const { key, value } of db
+    .prepare('SELECT key, value FROM app_settings')
+    .all()) {
+    try {
+      stored[key] = JSON.parse(value);
+    } catch {
+      // One invalid value should fall back to its default independently.
+    }
+  }
+  return normalizeSettings(stored);
+}
+
+export function pruneMonitoringHistory(db, settings) {
+  const now = Date.now();
+  const logThreshold = new Date(
+    now - settings.logRetentionDays * 86_400_000,
+  ).toISOString();
+  const metricsThreshold = new Date(
+    now - settings.metricsRetentionDays * 86_400_000,
+  ).toISOString();
+  db.prepare('DELETE FROM runtime_logs WHERE created_at < ?').run(logThreshold);
+  db.prepare('DELETE FROM events WHERE created_at < ?').run(logThreshold);
+  db.prepare('DELETE FROM traffic_samples WHERE created_at < ?').run(
+    metricsThreshold,
+  );
+}
+
 export function levelAllows(configuredLevel, messageLevel) {
   const threshold = LOG_LEVELS.indexOf(configuredLevel);
   const level = LOG_LEVELS.indexOf(messageLevel);

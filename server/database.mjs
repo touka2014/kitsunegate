@@ -14,7 +14,9 @@ import {
 import {
   levelAllows,
   normalizeSettings,
+  pruneMonitoringHistory,
   rangeDefinition,
+  readMonitoringSettings,
 } from './monitoring.mjs';
 
 const dataDirectory = path.resolve(
@@ -1168,16 +1170,7 @@ export function getTrafficTrend(range = '1h') {
 }
 
 export function getSettings() {
-  const rows = db.prepare('SELECT key, value FROM app_settings').all();
-  const stored = {};
-  for (const row of rows) {
-    try {
-      stored[row.key] = JSON.parse(row.value);
-    } catch {
-      // Ignore a damaged individual setting and fall back to its safe default.
-    }
-  }
-  return normalizeSettings(stored);
+  return readMonitoringSettings(db);
 }
 
 export function updateSettings(input) {
@@ -1198,17 +1191,7 @@ export function updateSettings(input) {
 }
 
 export function cleanupMonitoringData(settings = getSettings()) {
-  const logThreshold = new Date(
-    Date.now() - settings.logRetentionDays * 86_400_000,
-  ).toISOString();
-  const metricsThreshold = new Date(
-    Date.now() - settings.metricsRetentionDays * 86_400_000,
-  ).toISOString();
-  db.prepare('DELETE FROM runtime_logs WHERE created_at < ?').run(logThreshold);
-  db.prepare('DELETE FROM events WHERE created_at < ?').run(logThreshold);
-  db.prepare('DELETE FROM traffic_samples WHERE created_at < ?').run(
-    metricsThreshold,
-  );
+  pruneMonitoringHistory(db, settings);
 }
 
 export function getLatestTrafficTotals(groupId) {

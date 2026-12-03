@@ -25,6 +25,7 @@ COPY --from=build /app/node_modules/react-server-dom-webpack ./dist/standalone/n
 COPY --from=build /app/node_modules/scheduler ./dist/standalone/node_modules/scheduler
 COPY --from=build /app/server ./server
 COPY --from=build /app/scripts/container.mjs ./scripts/container.mjs
+COPY --from=build /app/scripts/repair-monitoring.mjs ./scripts/repair-monitoring.mjs
 COPY deploy/nginx.conf /etc/nginx/nginx.conf
 
 RUN mkdir -p /app/data /app/runtime/generated /run/kitsunegate

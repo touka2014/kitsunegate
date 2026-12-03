@@ -1,6 +1,15 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  createContext,
+  startTransition,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -478,7 +487,10 @@ export default function KitsuneGateDashboard() {
   const [busy, setBusy] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [newGroup, setNewGroup] = useState<GroupDraft>(emptyGroup);
-  const [detailId, setDetailId] = useState<string | null>(null);
+  const [details, setDetails] = useState<{ id: string | null; open: boolean }>({
+    id: null,
+    open: false,
+  });
   const [groupDraft, setGroupDraft] = useState<GroupDraft | null>(null);
   const [addNodeOpen, setAddNodeOpen] = useState(false);
   const [nodeDraft, setNodeDraft] = useState<NodeDraft>(emptyNode);
@@ -531,7 +543,7 @@ export default function KitsuneGateDashboard() {
   }, [loadState, state?.settings.metricsSampleIntervalSeconds]);
 
   const selectedGroup =
-    state?.groups.find((group) => group.id === detailId) ?? null;
+    state?.groups.find((group) => group.id === details.id) ?? null;
   const rememberedNodeId =
     selectedGroup?.nodes.find((node) => node.id === groupDraft?.selectedNodeId)
       ?.id ?? null;
@@ -575,9 +587,13 @@ export default function KitsuneGateDashboard() {
   );
 
   function openDetails(group: ProxyGroup) {
-    setDetailId(group.id);
+    setDetails({ id: group.id, open: true });
     setGroupDraft(toDraft(group));
     setConfigPreview(null);
+  }
+
+  function closeDetails() {
+    setDetails((current) => ({ ...current, open: false }));
   }
 
   async function mutate(
@@ -645,7 +661,7 @@ export default function KitsuneGateDashboard() {
       { method: 'DELETE' },
       '代理组已删除',
     );
-    if (ok) setDetailId(null);
+    if (ok) closeDetails();
   }
 
   async function addNode() {
@@ -1030,8 +1046,14 @@ export default function KitsuneGateDashboard() {
         </Dialog>
 
         <Sheet
-          open={Boolean(detailId)}
-          onOpenChange={(open) => !open && setDetailId(null)}
+          open={details.open}
+          onOpenChange={(open) => !open && closeDetails()}
+          onOpenChangeComplete={(open) => {
+            if (!open)
+              setDetails((current) =>
+                current.open ? current : { id: null, open: false },
+              );
+          }}
         >
           <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
             {selectedGroup && groupDraft && (
@@ -1081,48 +1103,50 @@ export default function KitsuneGateDashboard() {
                         添加节点
                       </Button>
                     </div>
-                    {selectedGroup.nodes.map((node) => (
-                      <NodeRow
-                        key={node.id}
-                        node={node}
-                        language={language}
-                        selectable={groupDraft.mode === 'fixed' && node.enabled}
-                        selected={fixedNodeId === node.id}
-                        busy={busy}
-                        onSelect={() =>
-                          setGroupDraft({
-                            ...groupDraft,
-                            selectedNodeId: node.id,
-                          })
-                        }
-                        onEdit={() => void openEditNode(node)}
-                        onToggle={() =>
-                          void mutate(
-                            `node-toggle-${node.id}`,
-                            `/nodes/${node.id}`,
-                            {
-                              method: 'PUT',
-                              body: JSON.stringify({ enabled: !node.enabled }),
-                            },
-                            node.enabled ? '节点已停用' : '节点已启用',
-                          )
-                        }
-                        onTest={() => void testNode(node)}
-                        onSpeed={() => setSpeedNode(node)}
-                        canMeasure={selectedGroup.enabled && node.enabled}
-                        onDelete={() => {
-                          if (
-                            window.confirm(t(`确定删除节点“${node.name}”吗？`))
-                          )
+                    <DeferredNodeActions key={selectedGroup.id}>
+                      {selectedGroup.nodes.map((node) => (
+                        <NodeRow
+                          key={node.id}
+                          node={node}
+                          language={language}
+                          selectable={groupDraft.mode === 'fixed' && node.enabled}
+                          selected={fixedNodeId === node.id}
+                          busy={busy}
+                          onSelect={() =>
+                            setGroupDraft({
+                              ...groupDraft,
+                              selectedNodeId: node.id,
+                            })
+                          }
+                          onEdit={() => void openEditNode(node)}
+                          onToggle={() =>
                             void mutate(
-                              `node-delete-${node.id}`,
+                              `node-toggle-${node.id}`,
                               `/nodes/${node.id}`,
-                              { method: 'DELETE' },
-                              '节点已删除',
-                            );
-                        }}
-                      />
-                    ))}
+                              {
+                                method: 'PUT',
+                                body: JSON.stringify({ enabled: !node.enabled }),
+                              },
+                              node.enabled ? '节点已停用' : '节点已启用',
+                            )
+                          }
+                          onTest={() => void testNode(node)}
+                          onSpeed={() => setSpeedNode(node)}
+                          canMeasure={selectedGroup.enabled && node.enabled}
+                          onDelete={() => {
+                            if (
+                              window.confirm(t(`确定删除节点“${node.name}”吗？`))
+                            )
+                              void mutate(
+                                `node-delete-${node.id}`,
+                                `/nodes/${node.id}`,
+                                { method: 'DELETE' },
+                                '节点已删除',
+                              );
+                          }}
+                        />
+                      ))}
+                    </DeferredNodeActions>
                     {!selectedGroup.nodes.length && (
                       <Empty
                         icon={Network}
@@ -2631,6 +2655,29 @@ function Field({
   );
 }
 
+const NodeActionsReady = createContext(false);
+
+function DeferredNodeActions({ children }: { children: ReactNode }) {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    // Give the browser a frame for node names and the current selection.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => startTransition(() => setReady(true)));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  return <NodeActionsReady.Provider value={ready}>{children}</NodeActionsReady.Provider>;
+}
+
+function NodeActionBar({ children }: { children: ReactNode }) {
+  const ready = useContext(NodeActionsReady);
+  return (
+    <div className="mt-3 grid min-h-15 grid-cols-2 gap-1 sm:flex sm:min-h-7 sm:flex-wrap sm:justify-end">
+      {ready && children}
+    </div>
+  );
+}
+
 function NodeRow({
   node,
   language,
@@ -2711,7 +2758,7 @@ function NodeRow({
           aria-label={translateUiText('启用节点', language)}
         />
       </div>
-      <div className="mt-3 flex flex-wrap justify-end gap-1">
+      <NodeActionBar>
         <Button
           variant="ghost"
           size="sm"
@@ -2738,7 +2785,7 @@ function NodeRow({
           <Trash2 />
           删除
         </Button>
-      </div>
+      </NodeActionBar>
     </div>
   );
 }
