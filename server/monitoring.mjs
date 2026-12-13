@@ -56,10 +56,8 @@ export function normalizeSettings(input = {}, current = DEFAULT_SETTINGS) {
 }
 
 export function rangeDefinition(range) {
-  return {
-    key: RANGE_DEFINITIONS[range] ? range : '1h',
-    ...(RANGE_DEFINITIONS[range] ?? RANGE_DEFINITIONS['1h']),
-  };
+  const key = Object.hasOwn(RANGE_DEFINITIONS, range) ? range : '1h';
+  return { key, ...RANGE_DEFINITIONS[key] };
 }
 
 export function readMonitoringSettings(db) {
@@ -117,4 +115,22 @@ export function advanceMonotonicCounter(previousValue, observedValue) {
   const observed = Math.max(0, Number(observedValue) || 0);
   const current = Math.max(previous, observed);
   return { current, delta: current - previous };
+}
+
+// The overview shows recent errors from this run. Maintenance failures have
+// their own persistent status, which also records recovery. Keep all logs intact.
+export function overviewErrors(logs, engine, now = Date.now()) {
+  const since = Math.max(Date.parse(engine.startedAt) || 0, now - 3600000);
+  return logs
+    .filter(
+      (log) =>
+        log.level === 'error' &&
+        Date.parse(log.createdAt) >= since &&
+        !(
+          engine.maintenance &&
+          log.source === 'engine' &&
+          /^Monitoring (cleanup|backup) failed:/.test(log.message)
+        ),
+    )
+    .slice(0, 4);
 }

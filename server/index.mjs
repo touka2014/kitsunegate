@@ -85,9 +85,18 @@ async function readBody(request) {
 }
 
 const server = http.createServer(async (request, response) => {
-  if (request.url === '/readyz' && request.method === 'GET') {
-    const ready = runtime.getStatus().status === 'running';
-    return sendJson(response, ready ? 200 : 503, { ready });
+  if (
+    request.method === 'GET' &&
+    ['/readyz', '/readyz?maintenance=1'].includes(request.url)
+  ) {
+    const { status, maintenance } = runtime.getStatus();
+    const degraded = Object.values(maintenance).some((task) => task.error);
+    const ready =
+      status === 'running' && !(request.url.includes('?') && degraded);
+    return sendJson(response, ready ? 200 : 503, {
+      ready,
+      maintenance: degraded ? 'degraded' : 'ok',
+    });
   }
   const origin = request.headers.origin;
   const host = request.headers.host;
@@ -190,6 +199,7 @@ const server = http.createServer(async (request, response) => {
         (a, b) => a.logLevel !== b.logLevel,
       );
       runtime.applySettings();
+      runtime.runMaintenance();
       return sendJson(response, 200, settings);
     }
     if (request.method === 'GET' && url.pathname === '/api/engine/preview') {

@@ -37,6 +37,9 @@ try {
       'REINDEX idx_events_created_at; REINDEX idx_traffic_samples_group_created',
     );
     pruneMonitoringHistory(db, readMonitoringSettings(db));
+    db.exec('COMMIT');
+    // Compact only the private copy, after repairing indexes and applying retention.
+    db.exec('VACUUM');
     const result = db.prepare('PRAGMA integrity_check(1)').get();
     if (result.integrity_check !== 'ok')
       throw new Error(result.integrity_check);
@@ -44,7 +47,6 @@ try {
       throw new Error(
         'Foreign key violations remain after applying the retention policy.',
       );
-    db.exec('COMMIT');
   } finally {
     db.close();
   }

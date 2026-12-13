@@ -43,6 +43,9 @@ const existingInstallation = !!db
 db.exec(`
   PRAGMA foreign_keys = ON;
   PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = FULL;
+  PRAGMA cell_size_check = ON;
+  PRAGMA busy_timeout = 3000;
 
   CREATE TABLE IF NOT EXISTS proxy_groups (
     id TEXT PRIMARY KEY,
@@ -1182,7 +1185,6 @@ export function updateSettings(input) {
   const timestamp = now();
   for (const [key, value] of Object.entries(settings))
     statement.run(key, JSON.stringify(value), timestamp);
-  cleanupMonitoringData(settings);
   addEvent({
     type: 'settings.updated',
     message: `Monitoring settings updated: ${settings.metricsSampleIntervalSeconds}s sampling, ${settings.logLevel} log level.`,

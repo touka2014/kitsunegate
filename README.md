@@ -79,6 +79,10 @@ Open `http://localhost:3000` and sign in as `kitsunegate`. The local API writes 
 
 ## Data and upgrades
 
+KitsuneGate checks SQLite integrity and foreign keys at startup and every six hours. It keeps three daily snapshots under `backups/` in the data directory. Each verified snapshot includes the database and the generated `.secret` key. If you supply `KITSUNEGATE_SECRET`, keep that value separately. Copy backups to another host for protection against disk failure.
+
+Settings shows the last successful cleanup and verified backup. The container health check includes maintenance failures. Use `/readyz` for proxy readiness or `/readyz?maintenance=1` to include database maintenance.
+
 Both container examples store the database and its credential-encryption key in `./deployment-data`. Before upgrading, stop the container and back up that directory together with any custom `KITSUNEGATE_SECRET`. For a Compose installation, run the pull and start commands above from the same directory after selecting the image tag you want.
 
 When moving from v0.1.x to Xray, allow a maintenance window for the first start. KitsuneGate validates existing nodes. If a node cannot be migrated, you can see the reason in its event history and edit its saved configuration.

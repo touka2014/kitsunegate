@@ -1,5 +1,8 @@
 import fs from 'node:fs';
 import net from 'node:net';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { probeThroughNode } from './probes.mjs';
 import { measureNodeSpeed, speedOptions } from './speedtest.mjs';
 import {
@@ -13,6 +16,7 @@ import path from 'node:path';
 
 import {
   db,
+  databasePath,
   addRuntimeLog,
   addTrafficSample,
   cleanupMonitoringData,
@@ -106,6 +110,12 @@ class RelayRuntime {
     this.healthTimer = null;
     this.sampleTimer = null;
     this.cleanupTimer = null;
+    this.maintenance = {
+      cleanup: { lastSuccess: null, failures: 0, error: null },
+      backup: { lastSuccess: null, failures: 0, error: null },
+    };
+    this.nextBackupCheck = 0;
+    this.backupTask = null;
     this.sampling = false;
     this.lastProbeAt = new Map();
     this.selectedByGroup = new Map();
@@ -127,7 +137,12 @@ class RelayRuntime {
       .join('')
       .trim();
     if (!clean) return;
-    addRuntimeLog(source, level, clean);
+    try {
+      addRuntimeLog(source, level, clean);
+    } catch (error) {
+      // Keep a failed log write from terminating the proxy supervisor.
+      console.error('Runtime log write failed:', error.message);
+    }
   }
 
   async start() {
@@ -158,17 +173,8 @@ class RelayRuntime {
       5000,
     );
     this.applySettings();
-    this.cleanupTimer = setInterval(() => {
-      try {
-        cleanupMonitoringData();
-      } catch (error) {
-        this.writeLog(
-          'engine',
-          'error',
-          `Monitoring cleanup failed: ${error.message}`,
-        );
-      }
-    }, 60_000);
+    this.runMaintenance();
+    this.cleanupTimer = setInterval(() => this.runMaintenance(), 60_000);
     void this.sampleTraffic().catch((error) =>
       this.writeLog(
         'engine',
@@ -176,6 +182,43 @@ class RelayRuntime {
         `Traffic sampling failed: ${error.message}`,
       ),
     );
+  }
+
+  reportMaintenance(name, error, timestamp = new Date().toISOString()) {
+    const status = this.maintenance[name];
+    const previous = status.error;
+    status.error = error;
+    status.failures = error ? status.failures + 1 : 0;
+    if (!error) status.lastSuccess = timestamp;
+    if (previous === error) return;
+    const message = error
+      ? `Monitoring ${name} failed: ${error}`
+      : `Monitoring ${name} recovered`;
+    console.error(message);
+    this.writeLog('engine', error ? 'error' : 'info', message);
+  }
+
+  runMaintenance() {
+    try {
+      cleanupMonitoringData();
+      this.reportMaintenance('cleanup', null);
+    } catch (error) {
+      this.reportMaintenance('cleanup', error.message);
+    }
+    if (this.backupTask || Date.now() < this.nextBackupCheck) return;
+    const script = fileURLToPath(new URL('./backup.mjs', import.meta.url));
+    this.backupTask = promisify(execFile)(process.execPath, [script, databasePath], {
+      timeout: 15 * 60_000,
+      windowsHide: true,
+    }).then(({ stdout }) => {
+      this.reportMaintenance('backup', null, stdout.trim());
+      this.nextBackupCheck = Date.now() + 6 * 3600_000;
+    }).catch((error) => {
+      this.reportMaintenance('backup', error.stderr?.trim() || error.message);
+      this.nextBackupCheck = Date.now() + 3600_000;
+    }).finally(() => {
+      this.backupTask = null;
+    });
   }
 
   applySettings() {
@@ -201,6 +244,7 @@ class RelayRuntime {
     clearInterval(this.sampleTimer);
     clearInterval(this.cleanupTimer);
     this.stopping = true;
+    await this.backupTask;
     await this.queue;
     for (const entry of this.servers.values()) entry.server.close();
     this.servers.clear();
@@ -863,6 +907,7 @@ class RelayRuntime {
       haproxyVersion: this.haproxyVersion,
       startedAt: this.startedAt,
       lastError: this.lastError,
+      maintenance: this.maintenance,
       configPath: this.generation?.coreFile ?? null,
     };
   }

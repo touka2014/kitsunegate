@@ -11,6 +11,57 @@ const script = fileURLToPath(
   new URL('../scripts/repair-monitoring.mjs', import.meta.url),
 );
 
+test('daily backup verifies the live WAL snapshot, preserves its key and rejects new damage', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kg-backup-'));
+  const file = path.join(dir, 'kitsunegate.db');
+  const db = new DatabaseSync(file, { enableForeignKeyConstraints: false });
+  t.after(() => {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE groups(id INTEGER PRIMARY KEY);
+    CREATE TABLE nodes(group_id INTEGER REFERENCES groups(id));
+    INSERT INTO groups VALUES (1);
+    INSERT INTO nodes VALUES (1);
+  `);
+  fs.writeFileSync(path.join(dir, '.secret'), 'test-key');
+  const root = path.join(dir, 'backups');
+  for (const year of [2000, 2001, 2002]) {
+    const previous = path.join(root, 'verified-' + year + '-01-01');
+    fs.mkdirSync(previous, { recursive: true });
+    fs.writeFileSync(path.join(previous, '.kitsunegate-backup'), 'fixture');
+  }
+  const env = { ...process.env };
+  delete env.KITSUNEGATE_SECRET;
+  delete env.RELAYDECK_SECRET;
+  const backupScript = fileURLToPath(new URL('./backup.mjs', import.meta.url));
+  const run = () =>
+    spawnSync(process.execPath, [backupScript, file], {
+      env,
+      encoding: 'utf8',
+    });
+  const first = run();
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(fs.readdirSync(root).length, 3);
+  const newest = path.join(root, fs.readdirSync(root).sort().at(-1));
+  assert.equal(
+    fs.readFileSync(path.join(newest, '.secret'), 'utf8'),
+    'test-key',
+  );
+  db.exec('INSERT INTO nodes VALUES (2)');
+  assert.match(run().stderr, /Invalid foreign key/);
+  const saved = new DatabaseSync(path.join(newest, 'kitsunegate.db'), {
+    readOnly: true,
+  });
+  try {
+    assert.equal(saved.prepare('SELECT count(*) AS n FROM nodes').get().n, 1);
+  } finally {
+    saved.close();
+  }
+});
+
 test('repair publishes only a verified copy and respects independent retention settings', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kg-repair-'));
   const source = path.join(dir, 'live.db');
