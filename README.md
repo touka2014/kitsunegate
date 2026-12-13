@@ -1,10 +1,12 @@
 <p align="center">
-  <img src="public/kitsunegate-mark.svg" width="128" alt="KitsuneGate fox with three independent routes">
+  <img src="public/kitsunegate-mark.svg" width="128" alt="KitsuneGate">
 </p>
 
 <h1 align="center">KitsuneGate</h1>
 
-KitsuneGate gives each proxy group its own SOCKS5 port. You can balance connections across several nodes on one port, keep a standby route on another and pin a third to a single node. Your clients keep the same proxy settings when you change the routes behind those ports.
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
+
+KitsuneGate gives each proxy group its own SOCKS5 port. In the example below, port `11080` balances connections across two nodes, `11081` switches to a standby if the primary fails, and `11082` always uses the selected node. You can change the routes behind each port without changing your clients' proxy settings.
 
 [Quick start](#quick-start) · [Traffic and speed tests](#traffic-and-speed-tests) · [Upgrades](#upgrades) · [Third Tail release notes](docs/releases/v0.3.0.md)
 
@@ -81,7 +83,7 @@ If Xray or HAProxy exits unexpectedly, KitsuneGate tries to bring the proxy proc
 | `/readyz` | Whether the proxy engine is running. |
 | `/readyz?maintenance=1` | Proxy readiness plus cleanup and backup status. The container health check uses this endpoint. |
 
-**Settings** shows the last successful cleanup and the timestamp of the latest verified backup. You can also check Xray and HAProxy releases separately. Each check contacts the component's official release listing and caches successful results for ten minutes. Checks leave the installed software and running processes unchanged.
+In **Settings**, you can see when cleanup last succeeded and when KitsuneGate last verified a backup. You can also check for Xray and HAProxy updates separately. Each check contacts the component's official release listing and caches successful results for ten minutes. Checking for updates leaves the installed software and running processes unchanged.
 
 ### Data and backups
 
