@@ -2,6 +2,8 @@
 // docker exec -i CONTAINER node --input-type=module < scripts/test-isolation.mjs
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import net from 'node:net';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -176,7 +178,10 @@ try {
     assert.equal(us.mode, originalUS.mode);
     assert.equal(us.algorithm, originalUS.algorithm);
     assert.deepEqual(us.probeUrls, originalUS.probeUrls);
-    assert.deepEqual(us.nodes.map((n) => n.id), [usNode.id]);
+    assert.deepEqual(
+      us.nodes.map((n) => n.id),
+      [usNode.id],
+    );
     assert.deepEqual(await api('/nodes/' + usNode.id + '/config'), usConfig);
     assert.ok(receivedBytes > initial, label + ' stalled');
     console.log(
@@ -236,6 +241,73 @@ try {
     0,
     'new Japanese connection after handoff',
   );
+  // Keep the download open across both crashes. It runs on an older
+  // generation, which still owns a copy of the shared listening socket.
+  // The empty-database check above and loopback-only network are both
+  // required before simulating a child exit in this disposable container.
+  assert.deepEqual(Object.keys(os.networkInterfaces()), ['lo']);
+  for (const component of ['xray', 'haproxy']) {
+    const startBytes = receivedBytes;
+    const previous = (await state()).engine;
+    const config = previous.configPath.replace(
+      /xray\.json$/,
+      component === 'xray' ? 'xray.json' : 'haproxy.cfg',
+    );
+    const pids = fs.readdirSync('/proc').filter((pid) => {
+      if (!/^\d+$/.test(pid)) return false;
+      try {
+        return fs
+          .readFileSync('/proc/' + pid + '/cmdline', 'utf8')
+          .split('\0')
+          .includes(config);
+      } catch {
+        return false;
+      }
+    });
+    assert.equal(pids.length, 1, 'expected one active test process');
+    process.kill(Number(pids[0]), 'SIGKILL');
+    let recovered = false;
+    for (let i = 0; i < 70; i++) {
+      await delay(200);
+      const { engine } = await state();
+      if (
+        engine.status === 'running' &&
+        engine.configPath !== previous.configPath
+      ) {
+        assert.equal(engine.lastExit.source, component);
+        assert.equal(engine.lastExit.signal, 'SIGKILL');
+        recovered = true;
+        break;
+      }
+    }
+    assert.ok(recovered, component + ' did not recover');
+    const probe = await api('/nodes/' + node.id + '/test', 'POST');
+    assert.ok(probe.probe.ok, 'recovered Xray must reach the loopback server');
+    // SO_REUSEPORT may send curl to either socket if a retired process
+    // is still holding the failed generation's listener.
+    const listeners = fs.readFileSync('/proc/net/tcp', 'utf8')
+      .split('\n')
+      .map((row) => row.trim().split(/\s+/))
+      .filter((row) => row[1]?.endsWith(':08F0') && row[3] === '0A');
+    assert.equal(listeners.length, 1, 'expected a single port 2288 listener');
+    const check = spawn('curl', [
+      '--fail',
+      '--silent',
+      '--show-error',
+      '--max-time',
+      '8',
+      '--noproxy',
+      '',
+      '--proxy',
+      'socks5h://127.0.0.1:2288',
+      checkUrl,
+    ]);
+    check.stderr.pipe(process.stderr);
+    const [exitCode] = await once(check, 'exit');
+    assert.equal(exitCode, 0);
+    assert.ok(receivedBytes > startBytes, 'draining download stalled');
+    console.log(component + ' recovery and proxied request passed');
+  }
   await delay(1000);
   done = true;
   const [code] = await completed;

@@ -28,6 +28,62 @@ after(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('recovery is bounded, cancels on shutdown and cannot replace a newer generation', async (t) => {
+  const isolated = new runtime.constructor();
+  const failed = {};
+  isolated.status = 'error';
+  isolated.generation = failed;
+  let calls = 0;
+  t.mock.method(isolated, 'writeLog', () => {});
+  t.mock.method(isolated, 'apply', async () => { calls++; throw new Error('not ready'); });
+  t.mock.timers.enable({apis: ['setTimeout']});
+  isolated.scheduleRecovery(failed);
+  isolated.generation = {};
+  t.mock.timers.tick(1000);
+  await isolated.queue;
+  assert.equal(calls, 0);
+  isolated.generation = failed;
+  isolated.scheduleRecovery(failed);
+  isolated.scheduleRecovery(failed);
+  for (const ms of [1000, 3000, 10000, 30000, 60000, 60000]) {
+    t.mock.timers.tick(ms);
+    await isolated.queue;
+  }
+  assert.equal(calls, 5);
+  assert.match(isolated.lastError, /repeated proxy failures/);
+  isolated.recoveryAttempts = [];
+  isolated.scheduleRecovery(failed);
+  isolated.generation = null;
+  await isolated.stop();
+  assert.equal(isolated.recoveryTimer, null);
+});
+
+test('route handoff waits for a ready replacement before disabling the old route', async (t) => {
+  const isolated = new runtime.constructor();
+  isolated.status = 'running';
+  isolated.useHAProxy = true;
+  isolated.generation = {};
+  isolated.groups = () => [{
+    id: 'test', enabled: true, mode: 'latency_best', latency_tolerance: 50,
+    nodes: [
+      { id: 'old', enabled: true, latency_ms: 350 },
+      { id: 'new', enabled: true, latency_ms: 100 },
+    ],
+  }];
+  let status = 'DOWN';
+  const commands = [];
+  t.mock.method(isolated, 'haproxyCommand', async (command) => {
+    commands.push(command);
+    return command === 'show stat' ? `# pxname,svname,status\npool_test,new,${status}\n` : '';
+  });
+  await isolated.syncRoutes('test');
+  assert.deepEqual(commands, ['enable server pool_test/new', 'show stat']);
+  status = 'UP';
+  commands.length = 0;
+  await isolated.syncRoutes('test');
+  assert.deepEqual(commands, ['enable server pool_test/new', 'show stat', 'disable server pool_test/old']);
+});
+
 test('unusable links are rejected before insertion, including disabled links', () => {
   const count = getState().groups[0].nodes.length;
   assert.throws(
@@ -104,7 +160,19 @@ test('split status line, explicit expected status, draft isolation, and all-down
       ).results[0].probe.ok,
       false,
     );
-    recordNodeHealth(n.id, { ok: false, error: 'down', latencyMs: null });
+    updateGroup('grp_us', {
+      probeUrls: ['http://probe.invalid/bad', 'http://probe.invalid/generate_204'],
+    });
+    const fallback = await runtime.testNode(n.id);
+    assert.equal(fallback.healthStatus, 'healthy');
+    assert.equal(fallback.failureCount, 0);
+    assert.deepEqual(fallback.probe.attempts.map((p) => p.statusCode), [407, 204]);
+    updateGroup('grp_us', {
+      probeUrls: ['http://probe.invalid/bad', 'http://probe.invalid/bad-again'],
+    });
+    const failed = await runtime.testNode(n.id);
+    assert.equal(failed.failureCount, 1);
+    assert.equal(failed.healthStatus, 'unhealthy');
     assert.equal(runtime.selectNode({ id: 'grp_us' }, {}), null);
     updateGroup('grp_us', { probeUrls: ['http://probe.invalid/pending'] });
     const pendingReport = runtime.testGroup('grp_us');

@@ -96,8 +96,9 @@ export async function negotiateSocks(socket, host, port) {
 export async function probeThroughNode(node, probeUrl, timeoutSeconds) {
   const started = performance.now();
   let socket, stream;
+  let phase = 'local adapter connection';
   const deadline = setTimeout(
-    () => (stream ?? socket)?.destroy(new Error('Health check timed out')),
+    () => (stream ?? socket)?.destroy(new Error(`Health check timed out during ${phase} (${timeoutSeconds}s)`)),
     timeoutSeconds * 1000,
   );
   try {
@@ -110,6 +111,7 @@ export async function probeThroughNode(node, probeUrl, timeoutSeconds) {
       port: node.adapter_port,
     });
     await once(socket, 'connect');
+    phase = 'SOCKS handshake';
     await negotiateSocks(socket, host, Number(url.port || (secure ? 443 : 80)));
     stream = secure
       ? tls.connect({
@@ -119,7 +121,9 @@ export async function probeThroughNode(node, probeUrl, timeoutSeconds) {
           rejectUnauthorized: true,
         })
       : socket;
+    phase = 'TLS handshake';
     if (secure) await once(stream, 'secureConnect');
+    phase = 'HTTP response';
     stream.write(
       'GET ' +
         url.pathname +

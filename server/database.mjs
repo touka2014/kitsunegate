@@ -1047,7 +1047,7 @@ export function recordNodeHealth(id, result) {
     severity: result.ok ? 'success' : 'error',
     type: 'node.checked',
     message: result.ok
-      ? `Live check passed for node “${node.name}”: HTTP ${result.statusCode}, ${Math.round(result.latencyMs)} ms.`
+      ? `Live check passed for node “${node.name}”${result.attempts?.length > 1 ? ' via fallback target ' + result.attempts.length : ''}: HTTP ${result.statusCode}, ${Math.round(result.latencyMs)} ms.`
       : `Live check failed for node “${node.name}”: ${result.error}`,
   });
   return { ...getNode(id), probe: result, successCount, failureCount };
@@ -1225,7 +1225,7 @@ export function getRoutingGroups(id) {
     ? db.prepare('SELECT * FROM proxy_groups WHERE id=?').all(id)
     : db.prepare('SELECT * FROM proxy_groups ORDER BY created_at').all();
   const nodes =
-    db.prepare(`SELECT id,name,enabled,adapter_port,priority,weight,latency_ms,health_status
+    db.prepare(`SELECT id,name,enabled,adapter_port,priority,weight,latency_ms,health_status,last_checked_at
     FROM proxy_nodes WHERE group_id=? ORDER BY priority,created_at`);
   return groups.map((group) => ({
     ...group,

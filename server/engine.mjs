@@ -1,4 +1,5 @@
 import { nodeOutbound } from './node-config.mjs';
+import { latencyChoice } from './latency.mjs';
 
 function escapeName(value) {
   return String(value).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -37,14 +38,20 @@ export function renderHAProxyConfig(groups, options = {}) {
     lines.push(`  balance ${modeAlgorithm(group)}`);
 
     const activeNodes = group.nodes.filter((node) => node.enabled);
+    const preferred =
+      group.mode === 'latency_best'
+        ? (group.latencyNodeId ?? latencyChoice(group, null)?.id)
+        : null;
     activeNodes.forEach((node, index) => {
       const selected = group.selected_node_id === node.id;
       let backup = '';
       if (group.mode === 'fallback' && index > 0) backup = ' backup';
       if (group.mode === 'fixed' && !selected) return;
-      if (group.mode === 'latency_best' && group.selected_node_id && !selected)
-        backup = ' backup';
-      if (node.health_status === 'unhealthy') backup += ' disabled';
+      if (
+        node.health_status === 'unhealthy' ||
+        (group.mode === 'latency_best' && node.id !== preferred)
+      )
+        backup += ' disabled';
       lines.push(
         `  server ${escapeName(node.id)} 127.0.0.1:${node.adapter_port} weight ${node.weight} check inter 5s rise ${group.rise_threshold} fall ${group.fall_threshold}${backup}`,
       );

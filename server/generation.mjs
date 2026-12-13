@@ -3,6 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { renderHAProxyConfig, renderXrayConfig } from './engine.mjs';
@@ -158,14 +159,32 @@ export async function prepare(groups, options) {
   async function launch(source, bin, args) {
     const child = spawn(bin, args, { cwd: dir, windowsHide: true });
     gen[source === 'haproxy' ? 'haproxy' : 'core'] = child;
-    for (const stream of [child.stdout, child.stderr])
-      stream.on('data', (chunk) => {
-        for (const line of chunk.toString().split(/\r?\n/).filter(Boolean)) {
-          lastDiagnostic = line;
-          log(source, line);
+    let panicFrames = null;
+    for (const stream of [child.stdout, child.stderr]) {
+      // A panic and its Go frames may span multiple pipe chunks. Keep a
+      // bounded source location trail even at warning/error log levels.
+      const lines = createInterface({ input: stream, crlfDelay: Infinity });
+      lines.on('line', (line) => {
+        if (!line.trim()) return;
+        if (source === 'xray' && /^(panic:|fatal error:)/.test(line)) {
+          panicFrames = 12;
+          log(source, /^panic: runtime error: slice bounds out of range \[[\d:]+\]$/.test(line)
+            ? line : 'Xray fatal runtime error');
+          return;
         }
+        if (panicFrames !== null) {
+          const frame = /(?:^|\/)([\w.-]+\/[\w.-]+\.go:\d+)\b/.exec(line);
+          if (frame && panicFrames > 0) {
+            log(source, 'Xray runtime error at ' + frame[1]);
+            panicFrames--;
+          }
+          return;
+        }
+        lastDiagnostic = line;
+        log(source, line);
       });
-    child.on('exit', (code) => onExit(gen, source, code));
+    }
+    child.on('exit', (code, signal) => onExit(gen, source, code, signal, child.pid));
     await once(child, 'spawn');
     return child;
   }
@@ -245,7 +264,13 @@ export async function prepare(groups, options) {
       await processReady(gen.core, { port, host: '127.0.0.1' });
     if (haproxyBinary) {
       const args = ['-db', '-f', gen.haFile];
-      if (alive(previous?.haproxy)) args.push('-x', previous.socket);
+      // A retired process can still own the shared listening socket while
+      // draining streams. Reuse it after a crash rather than binding a
+      // second SO_REUSEPORT socket that only receives some new clients.
+      const donor = alive(previous?.haproxy)
+        ? previous
+        : options.drainingListener?.();
+      if (donor) args.push('-x', donor.socket);
       await launch('haproxy', haproxyBinary, args);
       await processReady(gen.haproxy, { path: gen.socket });
     }

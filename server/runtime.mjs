@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { probeThroughNode } from './probes.mjs';
+import { latencyChoice } from './latency.mjs';
 import { measureNodeSpeed, speedOptions } from './speedtest.mjs';
 import {
   alive,
@@ -119,6 +120,7 @@ class RelayRuntime {
     this.sampling = false;
     this.lastProbeAt = new Map();
     this.selectedByGroup = new Map();
+    this.routeUpdates = new Map();
     this.groupTests = new Map();
     this.nodeTests = new Map();
     this.speedQueue = Promise.resolve();
@@ -128,6 +130,9 @@ class RelayRuntime {
     this.haproxyVersion = null;
     this.useHAProxy = false;
     this.lastMetricsErrorAt = 0;
+    this.recoveryTimer = null;
+    this.recoveryAttempts = [];
+    this.lastExit = null;
   }
 
   writeLog(source, level, message) {
@@ -239,11 +244,13 @@ class RelayRuntime {
   }
 
   async stop() {
+    this.stopping = true;
+    clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = null;
     this.speedGeneration.abort(new Error('Proxy runtime stopped.'));
     clearInterval(this.healthTimer);
     clearInterval(this.sampleTimer);
     clearInterval(this.cleanupTimer);
-    this.stopping = true;
     await this.backupTask;
     await this.queue;
     for (const entry of this.servers.values()) entry.server.close();
@@ -267,6 +274,15 @@ class RelayRuntime {
 
   async retire(gen) {
     gen.retired = true;
+    // A crashed core cannot finish any streams. Its surviving peer can
+    // still hold a shared listening FD until the next traffic sample.
+    // Close it now so a second failure cannot strand that listener.
+    if (!alive(gen.core) || (gen.haproxy && !alive(gen.haproxy))) {
+      await discard(gen).catch((error) =>
+        this.writeLog('engine', 'warning', error.message),
+      );
+      return;
+    }
     this.retired.add(gen);
     const finish = () => {
       if (this.retired.delete(gen))
@@ -299,6 +315,39 @@ class RelayRuntime {
         gen.haproxy.kill('SIGUSR1');
       }
     } else if (!gen.clients) finish();
+  }
+
+  // Serialize recovery with saves. A manual reload or a newer generation
+  // supersedes the failed one, even if the timer has already fired.
+  scheduleRecovery(failed) {
+    if (this.stopping || failed !== this.generation || this.recoveryTimer) return;
+    const delays = [1000, 3000, 10000, 30000, 60000];
+    const now = Date.now();
+    this.recoveryAttempts = this.recoveryAttempts.filter(at => now - at < 300000);
+    const delay = delays[this.recoveryAttempts.length];
+    if (!delay) {
+      this.lastError = 'Automatic recovery stopped after repeated proxy failures. Review logs and reload the engine.';
+      this.writeLog('engine', 'error', this.lastError);
+      return;
+    }
+    this.recoveryTimer = setTimeout(() => {
+      this.queue = this.queue.then(async () => {
+        this.recoveryTimer = null;
+        if (this.stopping || failed !== this.generation || this.status !== 'error') return;
+        this.recoveryAttempts.push(Date.now());
+        try {
+          await this.apply('Automatic recovery', undefined, () => true);
+          if (this.status === 'running') {
+            this.writeLog('engine', 'warning', 'Proxy processes recovered after unexpected exit.');
+          }
+        } catch {
+          // Core validation failures can contain credentials.
+          this.writeLog('engine', 'error', 'Automatic recovery could not start the proxy processes.');
+          this.scheduleRecovery(failed);
+        }
+      });
+    }, delay);
+    this.recoveryTimer.unref();
   }
 
   reload(reason, mutate, requiresReload = () => true) {
@@ -342,21 +391,36 @@ class RelayRuntime {
       balancer === 'builtin' ? null : haproxyExecutablePath();
     if (balancer === 'haproxy' && !haproxyBinary)
       throw new Error('Required HAProxy binary is missing.');
+    const choices = new Map();
+    for (const group of groups) {
+      if (group.enabled && group.mode === 'latency_best') {
+        const choice = latencyChoice(group, this.selectedByGroup.get(group.id));
+        choices.set(group.id, choice);
+        group.latencyNodeId = choice?.id;
+      }
+    }
     const gen = await prepare(groups, {
       directory: generatedDirectory,
       socketPath: haproxySocketPath,
       binary: executablePath(),
       haproxyBinary,
       previous,
+      drainingListener: () =>
+        [...this.retired].findLast((g) => g.draining && alive(g.haproxy)),
       editedNodeId: candidateResult?.sourceType ? candidateResult.id : null,
       logLevel: settings.logLevel,
       log: (source, line) => this.writeLog(source, logLevel(line), line),
-      onExit: (generation, source, code) => {
+      onExit: (generation, source, code, signal, pid) => {
         if (this.generation === generation && !this.stopping) {
           this.speedGeneration.abort(new Error('Proxy runtime stopped.'));
           this.status = 'error';
-          this.lastError = source + ' exited with code ' + code;
+          this.sampleGap = true;
+          this.lastExit = {source, code, signal, at: new Date().toISOString()};
+          const version = source === 'haproxy' ? generation.haproxyVersion : generation.version;
+          this.lastError = `${source} pid=${pid} version=${version} exited code=${code} signal=${signal ?? 'none'}`;
+          console.error(this.lastError);
           this.writeLog(source, 'error', this.lastError);
+          this.scheduleRecovery(generation);
         }
       },
     });
@@ -394,7 +458,11 @@ class RelayRuntime {
     }
     this.speedGeneration.abort(new Error('Proxy configuration changed. Run the speed test again.'));
     this.speedGeneration = new AbortController();
+    clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = null;
     this.generation = gen;
+    this.selectedByGroup = choices;
+    this.routeUpdates.clear();
     this.groupTests.clear();
     this.nodeTests.clear();
     this.coreProcess = gen.core;
@@ -520,61 +588,64 @@ class RelayRuntime {
     });
   }
 
-  async syncHAProxyGroup(groupId) {
-    if (!this.useHAProxy || this.status !== 'running') return;
-    const group = this.groups(groupId)[0];
-    if (!group?.enabled) return;
-    const enabled = group.nodes.filter(
-      (node) =>
-        node.enabled &&
-        (group.mode !== 'fixed' || node.id === group.selected_node_id),
-    );
-    const available = enabled.filter(
-      (node) => node.health_status !== 'unhealthy',
-    );
-    let allowed = new Set(available.map((node) => node.id));
-    if (group.mode === 'fixed') {
-      allowed = new Set(
-        available.some((node) => node.id === group.selected_node_id)
-          ? [group.selected_node_id]
-          : [],
-      );
-    } else if (group.mode === 'latency_best' && available.length) {
-      const best = [...available].sort(
-        (a, b) =>
-          (a.latency_ms ?? Number.MAX_SAFE_INTEGER) -
-          (b.latency_ms ?? Number.MAX_SAFE_INTEGER),
-      )[0];
-      const current = available.find(
-        (node) =>
-          node.id ===
-          (this.selectedByGroup.get(group.id) ?? group.selected_node_id),
-      );
-      const selected =
-        current &&
-        (current.latency_ms ?? Number.MAX_SAFE_INTEGER) <=
-          (best.latency_ms ?? Number.MAX_SAFE_INTEGER) + group.latency_tolerance
-          ? current
-          : best;
-      this.selectedByGroup.set(group.id, selected.id);
-      allowed = new Set([selected.id]);
+  async syncRoutes(groupId) {
+    const generation = this.generation;
+    const previous = this.routeUpdates.get(groupId) ?? Promise.resolve();
+    const task = previous.then(async () => {
+      if (generation !== this.generation || this.status !== 'running') return;
+      const group = this.groups(groupId)[0];
+      if (!group?.enabled) return;
+      const latencyMode = group.mode === 'latency_best';
+      const choice = latencyMode
+        ? latencyChoice(group, this.selectedByGroup.get(groupId))
+        : null;
+      if (!this.useHAProxy) {
+        if (latencyMode) this.selectedByGroup.set(groupId, choice);
+        return;
+      }
+      const pool = 'pool_' + haproxyName(groupId);
+      const nodes = group.nodes.filter((node) =>
+        node.enabled && (group.mode !== 'fixed' || node.id === group.selected_node_id));
+      const allowed = nodes.filter((node) =>
+        node.health_status !== 'unhealthy' && (!latencyMode || node.id === choice?.id));
+      const setEnabled = async (node, enabled) => {
+        const command = enabled ? 'enable' : 'disable';
+        const reply = await this.haproxyCommand(
+          `${command} server ${pool}/${haproxyName(node.id)}`, 2000, generation,
+        );
+        if (reply.trim()) throw new Error(reply.trim());
+      };
+
+      // Enabling a server starts HAProxy's checks. Keep the old healthy route
+      // until HAProxy reports the replacement is accepting connections.
+      await Promise.all(allowed.map((node) => setEnabled(node, true)));
+      if (latencyMode && choice && nodes.length > 1) {
+        const stats = await this.haproxyCommand('show stat', 2000, generation);
+        const [header, ...rows] = stats.trim().split(/\r?\n/);
+        const fields = header.replace(/^#\s*/, '').split(',');
+        const ready = rows.some((row) => {
+          const values = row.split(',');
+          return values[fields.indexOf('pxname')] === pool &&
+            values[fields.indexOf('svname')] === haproxyName(choice.id) &&
+            /^UP\b/.test(values[fields.indexOf('status')]);
+        });
+        if (!ready) return;
+      }
+      if (generation !== this.generation) return;
+      await Promise.all(nodes.filter((node) => !allowed.includes(node))
+        .map((node) => setEnabled(node, false)));
+      if (latencyMode && generation === this.generation)
+        this.selectedByGroup.set(groupId, choice);
+    }).catch((error) => {
+      if (generation === this.generation)
+        this.writeLog('haproxy', 'warning', `Route update failed for ${groupId}: ${error.message}`);
+    });
+    this.routeUpdates.set(groupId, task);
+    try {
+      await task;
+    } finally {
+      if (this.routeUpdates.get(groupId) === task) this.routeUpdates.delete(groupId);
     }
-    await Promise.all(
-      enabled.map(async (node) => {
-        const command = allowed.has(node.id) ? 'enable' : 'disable';
-        try {
-          await this.haproxyCommand(
-            `${command} server pool_${haproxyName(group.id)}/${haproxyName(node.id)}`,
-          );
-        } catch (error) {
-          this.writeLog(
-            'haproxy',
-            'warning',
-            `Failed to synchronize node ${node.name}: ${error.message}`,
-          );
-        }
-      }),
-    );
   }
 
   async refreshHAProxyMetrics() {
@@ -670,24 +741,12 @@ class RelayRuntime {
     if (group.mode === 'fallback')
       return [...candidates].sort((a, b) => a.priority - b.priority)[0];
     if (group.mode === 'latency_best') {
-      const best = [...candidates].sort(
-        (a, b) =>
-          (a.latency_ms ?? Number.MAX_SAFE_INTEGER) -
-          (b.latency_ms ?? Number.MAX_SAFE_INTEGER),
-      )[0];
-      const current = candidates.find(
-        (node) =>
-          node.id ===
-          (this.selectedByGroup.get(group.id) ?? group.selected_node_id),
-      );
-      if (
-        current &&
-        (current.latency_ms ?? Number.MAX_SAFE_INTEGER) <=
-          (best.latency_ms ?? Number.MAX_SAFE_INTEGER) + group.latency_tolerance
-      )
-        return current;
-      this.selectedByGroup.set(group.id, best.id);
-      return best;
+      const previous = this.selectedByGroup.get(group.id);
+      const current = candidates.find((node) => node.id === previous?.id);
+      if (current) return current;
+      const choice = latencyChoice(group, null);
+      this.selectedByGroup.set(group.id, choice);
+      return candidates.find((node) => node.id === choice?.id) ?? null;
     }
     if (group.algorithm === 'random') {
       const total = candidates.reduce((sum, node) => sum + node.weight, 0);
@@ -735,7 +794,7 @@ class RelayRuntime {
     return run;
   }
 
-  async testNode(id, syncHAProxy = true, draft, knownGroup) {
+  async testNode(id, sync = true, draft, knownGroup) {
     const group = knownGroup ?? this.groups(getNode(id).groupId)[0];
     if (draft) return this.probeNode(group, id, draft);
     let pending = this.nodeTests.get(id);
@@ -746,7 +805,7 @@ class RelayRuntime {
       this.nodeTests.set(id, pending);
     }
     const result = await pending;
-    if (syncHAProxy) await this.syncHAProxyGroup(group.id);
+    if (sync) await this.syncRoutes(group.id);
     return result;
   }
 
@@ -787,9 +846,12 @@ class RelayRuntime {
       attempts.push(probe);
       if (probe.ok) break;
     }
-    if (generation !== this.generation || draft)
+    if (generation !== this.generation || !alive(generation.core) || draft)
       return { ...checkedNode, probe: { ...probe, attempts } };
-    return recordNodeHealth(id, { ...probe, attempts });
+    const error = !probe.ok && attempts.length > 1
+      ? attempts.map((attempt, i) => 'target ' + (i + 1) + ': ' + attempt.error).join(' · ')
+      : probe.error;
+    return recordNodeHealth(id, { ...probe, error, attempts });
   }
 
   async testGroup(id, draft) {
@@ -811,7 +873,7 @@ class RelayRuntime {
         .filter((node) => node.enabled)
         .map((node) => this.testNode(node.id, false, draft, group)),
     );
-    if (!draft) await this.syncHAProxyGroup(id);
+    if (!draft) await this.syncRoutes(id);
     return {
       groupId: id,
       groupName: group.name,
@@ -908,6 +970,8 @@ class RelayRuntime {
       startedAt: this.startedAt,
       lastError: this.lastError,
       maintenance: this.maintenance,
+      lastExit: this.lastExit,
+      recoveryPending: Boolean(this.recoveryTimer),
       configPath: this.generation?.coreFile ?? null,
     };
   }

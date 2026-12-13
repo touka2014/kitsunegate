@@ -71,7 +71,7 @@ test('HTTP probes stop on EOF and share one deadline across handshake and respon
     async (node) => {
       const result = await probeThroughNode(node, 'http://test.invalid/', 1);
       assert.equal(result.ok, false);
-      assert.match(result.error, /timed out/);
+      assert.match(result.error, /timed out during HTTP response \(1s\)/);
     },
   );
 });

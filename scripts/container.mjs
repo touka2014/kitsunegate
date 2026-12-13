@@ -1,5 +1,4 @@
-import { spawn } from 'node:child_process';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 
 const adminUser =
@@ -28,35 +27,43 @@ fs.writeFileSync(passwordFile, `${adminUser}:${passwordHash}\n`, {
 fs.chownSync(passwordFile, process.getuid(), webGroup);
 fs.chmodSync(passwordFile, 0o640);
 
-const children = [
-  spawn(process.execPath, ['server/index.mjs'], {
+const nginxVersion = spawnSync('nginx', ['-v'], {
+  encoding: 'utf8',
+}).stderr?.trim();
+const children = {
+  api: spawn(process.execPath, ['server/index.mjs'], {
     stdio: 'inherit',
     env: { ...process.env, KITSUNEGATE_WEB_GID: String(webGroup) },
   }),
-  spawn(process.execPath, ['dist/standalone/server.js'], {
+  dashboard: spawn(process.execPath, ['dist/standalone/server.js'], {
     stdio: 'inherit',
     env: { ...process.env, HOST: '127.0.0.1', PORT: '3000' },
   }),
-  spawn('nginx', ['-g', 'daemon off;'], { stdio: 'inherit', env: process.env }),
-];
+  nginx: spawn('nginx', ['-g', 'daemon off;'], {
+    stdio: 'inherit',
+    env: process.env,
+  }),
+};
 
 let stopping = false;
 function stop(code = 0) {
   if (stopping) return;
   stopping = true;
-  for (const child of children) child.kill('SIGTERM');
-  setTimeout(() => process.exit(code), 2000).unref();
+  process.exitCode = code;
+  for (const child of Object.values(children)) child.kill('SIGTERM');
+  setTimeout(() => process.exit(code), 8000).unref();
 }
 
-for (const child of children) {
+for (const [name, child] of Object.entries(children)) {
+  const version = name === 'nginx' ? nginxVersion : process.version;
   child.on('error', (error) => {
-    console.error(error);
+    console.error(`Failed to start ${name}`, error);
     stop(1);
   });
   child.on('exit', (code, signal) => {
     if (!stopping) {
       console.error(
-        `Container service exited: code=${code ?? 'null'} signal=${signal ?? 'none'}`,
+        `${new Date().toISOString()} ${name} pid=${child.pid} version=${version} exited code=${code ?? 'null'} signal=${signal ?? 'none'}`,
       );
       stop(code || 1);
     }
