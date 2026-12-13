@@ -3397,6 +3397,9 @@ function SettingsPanel({
 }) {
   const [draft, setDraft] = useState(settings);
   const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<'saved' | { error: string } | null>(
+    null,
+  );
   const valid = [
     [draft.metricsSampleIntervalSeconds, 60],
     [draft.metricsRetentionDays, 30],
@@ -3407,6 +3410,7 @@ function SettingsPanel({
 
   async function save() {
     setSaving(true);
+    setFeedback(null);
     try {
       const saved = await api<AppSettings>('/settings', {
         method: 'PUT',
@@ -3414,16 +3418,10 @@ function SettingsPanel({
       });
       setDraft(saved);
       await onSaved();
-      toast.add({
-        title: '系统设置已保存',
-        description: '采样调度、日志等级和界面语言已经实时生效。',
-        type: 'success',
-      });
+      setFeedback('saved');
     } catch (error) {
-      toast.add({
-        title: '保存失败',
-        description: error instanceof Error ? error.message : '未知错误',
-        type: 'error',
+      setFeedback({
+        error: error instanceof Error ? error.message : '未知错误',
       });
     } finally {
       setSaving(false);
@@ -3432,7 +3430,11 @@ function SettingsPanel({
 
   return (
     <section className="space-y-4">
-      <div className="grid gap-4 xl:grid-cols-3">
+      <fieldset
+        className="grid min-w-0 gap-4 xl:grid-cols-3"
+        disabled={saving}
+        onChange={() => setFeedback(null)}
+      >
         <article className="panel p-5">
           <div className="flex items-start gap-3 xl:min-h-16">
             <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
@@ -3551,13 +3553,35 @@ function SettingsPanel({
             </p>
           </div>
         </article>
-      </div>
-      <div className="panel flex flex-wrap items-center justify-between gap-4 p-5">
-        <div>
-          <p className="text-sm font-medium">当前预计刷新延迟</p>
-          <p className="text-xs text-muted-foreground">
-            页面刷新会跟随采样间隔，最低约 1 秒。
-          </p>
+      </fieldset>
+      <div className="panel flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div
+          className="min-w-0 wrap-anywhere"
+          role={feedback && feedback !== 'saved' ? 'alert' : 'status'}
+        >
+          {feedback === 'saved' ? (
+            <>
+              <p className="flex items-center gap-1.5 text-sm font-medium text-emerald-700">
+                <CheckCircle2 className="size-4" aria-hidden="true" />
+                系统设置已保存
+              </p>
+              <p className="text-xs text-muted-foreground">
+                采样调度、日志等级和界面语言已经实时生效。
+              </p>
+            </>
+          ) : feedback ? (
+            <>
+              <p className="text-sm font-medium text-destructive">保存失败</p>
+              <p className="text-xs text-destructive">{feedback.error}</p>
+            </>
+          ) : (
+            <>
+              <p className="text-sm font-medium">当前预计刷新延迟</p>
+              <p className="text-xs text-muted-foreground">
+                页面刷新会跟随采样间隔，最低约 1 秒。
+              </p>
+            </>
+          )}
         </div>
         <Button onClick={() => void save()} disabled={saving || !valid}>
           {saving ? <Loader2 className="animate-spin" /> : <Save />}保存并应用
