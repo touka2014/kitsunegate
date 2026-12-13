@@ -22,6 +22,37 @@ type LocalizedValues = [
 ];
 
 const phrases: Record<string, LocalizedValues> = {
+  组件更新: ['Component updates','コンポーネントの更新','Mises à jour des composants','구성 요소 업데이트'],
+  '手动查询官方发布信息，结果缓存 10 分钟。检查不会安装组件或重启服务。': [
+    'Check official releases on demand. Results are cached for 10 minutes. Checks do not install software or restart services.',
+    '公式リリースを手動で確認します。結果は10分間キャッシュされます。インストールや再起動は行いません。',
+    'Vérification manuelle des versions officielles. Résultats en cache pendant 10 minutes. Aucune installation ni redémarrage.',
+    '공식 릴리스를 수동으로 확인합니다. 결과는 10분간 캐시되며 설치나 재시작은 실행되지 않습니다.',
+  ],
+  未启用: ['Not active','未使用','Inactif','비활성'],
+  检查更新: ['Check for updates','更新を確認','Vérifier les mises à jour','업데이트 확인'],
+  正在检查: ['Checking…','確認中…','Vérification…','확인 중…'],
+  '暂时无法获取版本，请稍后重试。': ['Version check failed. Try again later.','バージョンを取得できません。後で再試行してください。','Version indisponible. Réessayez plus tard.','버전을 확인할 수 없습니다. 나중에 다시 시도하세요.'],
+  上游有新版本: ['New upstream release','新しい公式リリースあり','Nouvelle version en amont','새 업스트림 버전'],
+  未发现更新版本: ['No newer release found','新しいバージョンはありません','Aucune version plus récente','새 버전 없음'],
+  上游稳定版: ['Upstream stable','公式安定版','Version stable en amont','업스트림 안정 버전'],
+  当前系列最新补丁: ['Latest in this series','現在の系列の最新版','Dernier correctif de cette série','현재 계열의 최신 패치'],
+  上次检查: ['Last checked','最終確認','Dernière vérification','마지막 확인'],
+  '自行构建时，请同时更新安装脚本中的版本和各平台 SHA-256，再重建镜像。': [
+    'For custom builds, update the version and platform SHA-256 checksums in the installer before rebuilding the image.',
+    '自分でビルドする場合、インストーラーのバージョンと各環境用の SHA-256 を更新してイメージを再構築します。',
+    'Pour une image personnalisée, mettez à jour la version et les empreintes SHA-256 de chaque plateforme avant de reconstruire l’image.',
+    '직접 빌드하는 경우 설치 스크립트의 버전과 플랫폼별 SHA-256을 업데이트한 후 이미지를 다시 빌드하세요.',
+  ],
+  '容器使用 Debian 软件包。上游版本仅供参考，发行版可能已回移补丁。升级前请核对软件包修订号。': [
+    'The image uses Debian packages, which may include backported fixes. Check the package revision before upgrading.',
+    'コンテナは Debian パッケージを使用します。修正がバックポートされている場合があるので、更新前にリビジョンをご確認ください。',
+    'Le paquet Debian peut contenir des correctifs rétroportés. Vérifiez sa révision avant la mise à niveau.',
+    '컨테이너는 Debian 패키지를 사용합니다. 패치가 백포트되었을 수 있으므로 업그레이드 전에 패키지 리비전을 확인하세요.',
+  ],
+  官方发布页: ['Official releases','公式リリース','Versions officielles','공식 릴리스'],
+  最近一次异常退出: ['Last unexpected exit','直近の異常終了','Dernier arrêt inattendu','최근 비정상 종료'],
+  已恢复运行: ['Recovered','復旧済み','Service rétabli','복구됨'],
   配置文件: ['Config', '設定', 'Config', '설정'],
   新建: ['New', '作成', 'Créer', '추가'],
   导航: ['Navigation', 'ナビゲーション', 'Navigation', '탐색'],

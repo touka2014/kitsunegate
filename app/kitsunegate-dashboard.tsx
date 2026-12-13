@@ -47,6 +47,7 @@ import {
 import { TrafficPanel, formatSpeed } from './traffic-panel';
 import { api } from './api';
 import { usePolling } from './use-polling';
+import { ComponentUpdates, useUpdateChecks } from './component-updates';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -459,6 +460,7 @@ function SelectField({
 
 export default function KitsuneGateDashboard() {
   const [state, setState] = useState<AppState | null>(null);
+  const updates = useUpdateChecks();
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const [view, setView] = useState<View>('overview');
   const [loading, setLoading] = useState(true);
@@ -1115,6 +1117,10 @@ export default function KitsuneGateDashboard() {
               language={language}
               groups={state?.groups ?? []}
             />
+          )}
+
+          {view === 'settings' && (
+            <ComponentUpdates engine={state.engine} updates={updates} language={language} />
           )}
 
           {view === 'settings' && state && (

@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { overviewErrors } from './monitoring.mjs';
 import { historyRequest } from './history.mjs';
+import { createUpdateChecker } from './component-updates.mjs';
 import { probeOptions } from './probes.mjs';
 
 import {
@@ -149,6 +150,8 @@ async function queryHistory(range) {
   return JSON.parse(stdout);
 }
 
+const checkUpdate = createUpdateChecker();
+
 const server = http.createServer(async (request, response) => {
   if (
     request.method === 'GET' &&
@@ -201,6 +204,25 @@ const server = http.createServer(async (request, response) => {
   const segments = url.pathname.split('/').filter(Boolean);
 
   try {
+    if (
+      request.method === 'POST' &&
+      /^\/api\/updates\/(xray|haproxy)$/.test(url.pathname)
+    ) {
+      const component = segments[2];
+      const engine = runtime.getStatus();
+      const installed =
+        component === 'xray' ? engine.version : engine.haproxyVersion;
+      if (!installed)
+        return sendJson(response, 409, { error: 'Component not active.' });
+      try {
+        const result = await checkUpdate(component, installed);
+        return sendJson(response, 200, result);
+      } catch {
+        return sendJson(response, 502, {
+          error: 'Could not read the official release listing.',
+        });
+      }
+    }
     if (request.method === 'GET' && url.pathname === '/api/state') {
       const dashboard = url.searchParams.get('view') === 'dashboard';
       const events = !dashboard || url.searchParams.get('events') === '1';
