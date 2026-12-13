@@ -1,41 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
-  <title id="title">KitsuneGate</title>
-  <desc id="desc">A fox guardian framed by a network gateway with three converging routes.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="KitsuneGate">
+  <title>KitsuneGate</title>
+  <desc>A fox guarding three independent proxy routes and their listener ports.</desc>
   <defs>
-    <linearGradient id="night" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#132951"/>
-      <stop offset="1" stop-color="#081326"/>
+    <linearGradient id="tile" x1=".14" y1="0" x2=".73" y2="1">
+      <stop stop-color="#18376D"/>
+      <stop offset=".48" stop-color="#0D2147"/>
+      <stop offset="1" stop-color="#071329"/>
     </linearGradient>
-    <linearGradient id="fox" x1="146" y1="112" x2="352" y2="374" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#FFB24A"/>
-      <stop offset="0.55" stop-color="#FF7A45"/>
-      <stop offset="1" stop-color="#F04474"/>
+    <linearGradient id="frame" x2="0" y2="1">
+      <stop stop-color="#98F6FF"/>
+      <stop offset=".32" stop-color="#52DAFF"/>
+      <stop offset="1" stop-color="#3987FB"/>
     </linearGradient>
-    <linearGradient id="route" x1="256" y1="84" x2="256" y2="452" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#7DE7FF"/>
-      <stop offset="1" stop-color="#2E8BFF"/>
+    <linearGradient id="fire" x1=".28" y1="0" x2=".64" y2="1">
+      <stop stop-color="#FFB842"/>
+      <stop offset=".42" stop-color="#FF8138"/>
+      <stop offset=".74" stop-color="#FD574E"/>
+      <stop offset="1" stop-color="#FB4072"/>
     </linearGradient>
-    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="7" result="blur"/>
-      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
+    <linearGradient id="fur" x1=".3" y1="0" x2=".55" y2="1">
+      <stop stop-color="#FFFCF5"/>
+      <stop offset="1" stop-color="#FFE2B8"/>
+    </linearGradient>
+    <linearGradient id="ear" x2="0" y2="1">
+      <stop stop-color="#C53938"/>
+      <stop offset="1" stop-color="#E84A1D"/>
+    </linearGradient>
   </defs>
-  <rect x="16" y="16" width="480" height="480" rx="116" fill="url(#night)"/>
-  <path d="M112 344V210c0-92 58-150 144-150s144 58 144 150v134" fill="none" stroke="url(#route)" stroke-width="22" stroke-linecap="round" opacity=".9"/>
-  <path d="M139 123l88 38-69 91zM373 123l-88 38 69 91z" fill="url(#fox)"/>
-  <path d="M256 139c-73 0-126 51-126 122 0 63 42 114 126 145 84-31 126-82 126-145 0-71-53-122-126-122z" fill="url(#fox)"/>
-  <path d="M256 170c-44 35-75 68-91 111 25-14 53-22 91-22s66 8 91 22c-16-43-47-76-91-111z" fill="#FFF4E8" opacity=".98"/>
-  <path d="M179 267c24 2 44 10 61 25-31 14-55 10-72-13zM333 267c-24 2-44 10-61 25 31 14 55 10 72-13z" fill="#0A1830"/>
-  <path d="M238 322h36l-18 18z" fill="#0A1830"/>
-  <path d="M256 341v42" stroke="#FFF4E8" stroke-width="10" stroke-linecap="round"/>
-  <g fill="none" stroke="url(#route)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">
-    <path d="M104 423h76l38-40"/>
-    <path d="M408 423h-76l-38-40"/>
-    <path d="M256 452v-69"/>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#tile)" stroke="#4365A3" stroke-opacity=".24" stroke-width="1"/>
+  <path d="M22 78V54C22 30 40 13 64 13S106 30 106 54V78" fill="none" stroke="url(#frame)" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <g>
+    <path d="M51 82L36 97H22" fill="none" stroke="#42E9C3" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="22" cy="97" r="6.8" fill="#42E9C3"/>
+    <circle cx="22" cy="97" r="2.856" fill="#091634"/>
   </g>
-  <g fill="#A8F3FF">
-    <circle cx="96" cy="423" r="15"/>
-    <circle cx="416" cy="423" r="15"/>
-    <circle cx="256" cy="460" r="15"/>
+  <g>
+    <path d="M64 88V110" fill="none" stroke="#49B5FF" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="64" cy="110" r="6.8" fill="#49B5FF"/>
+    <circle cx="64" cy="110" r="2.856" fill="#091634"/>
   </g>
+  <g>
+    <path d="M77 82L92 97H106" fill="none" stroke="#AC92FF" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="106" cy="97" r="6.8" fill="#AC92FF"/>
+    <circle cx="106" cy="97" r="2.856" fill="#091634"/>
+  </g>
+  <path d="M64 92C52 88 31 78 31 58Q31 49 36 42L32 23Q32 21 34 22L50 32Q64 27 78 32L94 22Q96 21 96 23L92 42Q97 49 97 58C97 78 76 88 64 92Z" fill="url(#fire)" stroke="#0F2549" stroke-width="4.4" stroke-linejoin="round" paint-order="stroke fill"/>
+  <path d="M37.5 29L47 35L40 42Z" fill="url(#ear)"/>
+  <g transform="translate(128 0) scale(-1 1)">
+    <path d="M37.5 29L47 35L40 42Z" fill="url(#ear)"/>
+  </g>
+  <path d="M64 36C55 43 47 52 42 61.5Q64 54 86 61.5C81 52 73 43 64 36Z" fill="url(#fur)"/>
+  <path d="M41 61Q51 61 60 68Q47 73 41 61Z" fill="#091634"/>
+  <g transform="translate(128 0) scale(-1 1)">
+    <path d="M41 61Q51 61 60 68Q47 73 41 61Z" fill="#091634"/>
+  </g>
+  <path d="M59 74H69L64 79Z" fill="#091634"/>
+  <path d="M64 79V86" fill="none" stroke="#FFF0DA" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

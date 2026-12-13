@@ -1,12 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="KitsuneGate">
+  <title>KitsuneGate</title>
+  <desc>A fox guarding three independent proxy routes and their listener ports.</desc>
   <defs>
-    <linearGradient id="b" x1="8" y1="4" x2="56" y2="60"><stop stop-color="#173362"/><stop offset="1" stop-color="#081326"/></linearGradient>
-    <linearGradient id="f" x1="18" y1="13" x2="46" y2="49"><stop stop-color="#FFB24A"/><stop offset=".55" stop-color="#FF7A45"/><stop offset="1" stop-color="#F04474"/></linearGradient>
+    <linearGradient id="fire" x2="0" y2="1">
+      <stop stop-color="#FFB334"/>
+      <stop offset="1" stop-color="#FF4759"/>
+    </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#b)"/>
-  <path d="M15 43V27C15 15 22 8 32 8s17 7 17 19v16" fill="none" stroke="#5FD9FF" stroke-width="4" stroke-linecap="round"/>
-  <path d="M16 16l13 6-10 13zM48 16l-13 6 10 13z" fill="url(#f)"/>
-  <path d="M32 18c-11 0-18 7-18 17 0 9 6 16 18 21 12-5 18-12 18-21 0-10-7-17-18-17z" fill="url(#f)"/>
-  <path d="M22 36c4 0 7 1 10 4-5 2-9 1-11-2zM42 36c-4 0-7 1-10 4 5 2 9 1 11-2z" fill="#09162B"/>
-  <path d="M29 45h6l-3 3z" fill="#09162B"/>
+  <rect width="128" height="128" rx="30" fill="#0B2044"/>
+  <path d="M20 70V52A44 40 0 0 1 108 52V70" fill="none" stroke="#60DFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M52 77L33 96H24" fill="none" stroke="#42E9C3" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 82V111" fill="none" stroke="#49B5FF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M76 77L95 96H104" fill="none" stroke="#AC92FF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="24" cy="96" r="9.6" fill="#42E9C3"/>
+  <circle cx="64" cy="111" r="9.6" fill="#49B5FF"/>
+  <circle cx="104" cy="96" r="9.6" fill="#AC92FF"/>
+  <path d="M64 91C40 83 27 67 34 46L30 23L50 33Q64 29 78 33L98 23L94 46C101 67 88 83 64 91Z" fill="url(#fire)"/>
+  <path d="M64 39L86 59Q64 53 42 59Z" fill="#FFFAE5"/>
+  <path d="M38 59L59 65Q44 74 38 59ZM90 59L69 65Q84 74 90 59ZM56 75H72L64 82Z" fill="#091634"/>
 </svg>

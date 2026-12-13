@@ -14,6 +14,10 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: 'KitsuneGate · HAProxy Control Plane',
+  icons: {
+    icon: { url: '/favicon.svg?v=p1', type: 'image/svg+xml', sizes: 'any' },
+    apple: { url: '/apple-touch-icon.png', sizes: '180x180' },
+  },
   description:
     'Manage regional proxy pools, health checks, and routing policies.',
 };

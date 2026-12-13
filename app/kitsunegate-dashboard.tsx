@@ -870,7 +870,7 @@ export default function KitsuneGateDashboard() {
             <span
               aria-hidden="true"
               className="size-8 bg-contain bg-center bg-no-repeat lg:size-10"
-              style={{ backgroundImage: "url('/kitsunegate-mark.svg')" }}
+              style={{ backgroundImage: "url('/kitsunegate-mark.svg?v=p1')" }}
             />
             <span className="text-lg font-semibold tracking-tight">
               KitsuneGate
