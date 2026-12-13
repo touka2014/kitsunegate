@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
+import { queryTrafficTrend } from './history.mjs';
 import { probeOptions } from './probes.mjs';
 import { decryptSecret, encryptSecret, maskProxyUri } from './crypto.mjs';
 import {
@@ -15,7 +16,6 @@ import {
   levelAllows,
   normalizeSettings,
   pruneMonitoringHistory,
-  rangeDefinition,
   readMonitoringSettings,
 } from './monitoring.mjs';
 
@@ -610,12 +610,19 @@ export function finishXrayMigration(rejected) {
   }
 }
 
-function serializeGroup(row) {
-  const nodes = db
-    .prepare(
-      'SELECT * FROM proxy_nodes WHERE group_id = ? ORDER BY priority, created_at',
-    )
-    .all(row.id);
+// Avoid reading encrypted configurations from SQLite during dashboard polling.
+const dashboardNodes = db.prepare(`
+  SELECT id, group_id, name, protocol, server, server_port, source_type,
+    adapter_port, weight, priority, enabled, health_status, latency_ms,
+    last_error, last_checked_at
+  FROM proxy_nodes WHERE group_id = ? ORDER BY priority, created_at
+`);
+const groupNodes = db.prepare(
+  'SELECT * FROM proxy_nodes WHERE group_id = ? ORDER BY priority, created_at',
+);
+
+function serializeGroup(row, dashboard = false) {
+  const nodes = (dashboard ? dashboardNodes : groupNodes).all(row.id);
   const enabledNodes = nodes.filter((node) => node.enabled);
   const healthy = enabledNodes.filter(
     (node) => node.health_status === 'healthy',
@@ -646,7 +653,6 @@ function serializeGroup(row) {
       throughputMbps: 0,
     },
     nodes: nodes.map((node) => {
-      const uri = decryptSecret(node.encrypted_uri);
       const sourceType = node.source_type ?? 'link';
       return {
         id: node.id,
@@ -656,9 +662,11 @@ function serializeGroup(row) {
         server: node.server,
         serverPort: node.server_port,
         sourceType,
-        uriHint:
-          sourceType === 'link'
-            ? maskProxyUri(uri)
+        // Polling never displays share links. Only decrypt on a full API request.
+        uriHint: dashboard
+          ? undefined
+          : sourceType === 'link'
+            ? maskProxyUri(decryptSecret(node.encrypted_uri))
             : `${sourceType === 'json' ? 'JSON' : 'Manual configuration'} · ${node.protocol.toUpperCase()}`,
         adapterPort: node.adapter_port,
         weight: node.weight,
@@ -673,12 +681,12 @@ function serializeGroup(row) {
   };
 }
 
-export function getState() {
+export function getState({ dashboard = false, events = true } = {}) {
   const groups = db
     .prepare('SELECT * FROM proxy_groups ORDER BY created_at')
     .all()
-    .map(serializeGroup);
-  const recentEvents = db
+    .map((row) => serializeGroup(row, dashboard));
+  const recentEvents = events ? db
     .prepare('SELECT * FROM events ORDER BY created_at DESC LIMIT 30')
     .all()
     .map((event) => ({
@@ -689,7 +697,7 @@ export function getState() {
       type: event.event_type,
       message: event.message,
       createdAt: event.created_at,
-    }));
+    })) : [];
   return {
     engine: {
       mode:
@@ -1112,64 +1120,7 @@ export function addTrafficSample(groupId, metrics) {
 }
 
 export function getTrafficTrend(range = '1h') {
-  const definition = rangeDefinition(range);
-  const end = Date.now(),
-    start = end - definition.seconds * 1000,
-    bucket = definition.bucketSeconds * 1000;
-  // Split intervals at bucket boundaries. A 60s sample covers twelve 5s buckets.
-  const rows = db
-    .prepare(`
-    WITH RECURSIVE samples AS (
-      SELECT group_id, bytes_in_per_second AS up, bytes_out_per_second AS down, active_connections AS connections,
-        CAST(round((julianday(created_at)-2440587.5)*86400000) AS INTEGER) AS finish, interval_ms
-      FROM traffic_samples WHERE created_at > ? AND created_at <= ? AND interval_ms > 0
-    ), spans(group_id,up,down,connections,begin,finish,epoch) AS (
-      SELECT group_id,up,down,connections,MAX(finish-interval_ms,?),finish,
-        CAST(MAX(finish-interval_ms,?) / ? AS INTEGER)*? FROM samples
-      UNION ALL
-      SELECT group_id,up,down,connections,begin,finish,epoch+? FROM spans WHERE epoch+? < finish
-    ), weights AS (
-      SELECT *, MIN(finish,epoch+?) - MAX(begin,epoch) AS ms FROM spans
-    ), per_group AS (
-      SELECT epoch,group_id,SUM(up*ms)/SUM(ms) AS up,SUM(down*ms)/SUM(ms) AS down,
-        SUM(1.0*connections*ms)/SUM(ms) AS conns FROM weights WHERE ms>0 GROUP BY epoch,group_id
-    )
-    SELECT epoch,SUM(up) AS bytesInPerSecond,SUM(down) AS bytesOutPerSecond,SUM(conns) AS activeConnections
-    FROM per_group GROUP BY epoch ORDER BY epoch
-  `)
-    .all(
-      new Date(start).toISOString(),
-      new Date(end).toISOString(),
-      start,
-      start,
-      bucket,
-      bucket,
-      bucket,
-      bucket,
-      bucket,
-    );
-  const byTime = new Map(rows.map((row) => [row.epoch, row]));
-  const points = [];
-  if (rows.length)
-    for (
-      let epoch = Math.floor(start / bucket) * bucket;
-      epoch < end;
-      epoch += bucket
-    ) {
-      const row = byTime.get(epoch);
-      points.push({
-        createdAt: new Date(epoch).toISOString(),
-        bytesInPerSecond: row?.bytesInPerSecond ?? null,
-        bytesOutPerSecond: row?.bytesOutPerSecond ?? null,
-        activeConnections: row?.activeConnections ?? null,
-      });
-    }
-  return {
-    range: definition.key,
-    label: definition.label,
-    bucketSeconds: definition.bucketSeconds,
-    points,
-  };
+  return queryTrafficTrend(db, range);
 }
 
 export function getSettings() {

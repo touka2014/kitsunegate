@@ -2,6 +2,7 @@
 
 import {
   createContext,
+  memo,
   startTransition,
   useCallback,
   useContext,
@@ -23,6 +24,10 @@ import {
   Languages,
   Link2,
   ListTree,
+  Menu,
+  X,
+  ChevronLeft,
+  ChevronRight,
   Loader2,
   Network,
   Pencil,
@@ -39,14 +44,9 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-} from 'recharts';
+import { TrafficPanel, formatSpeed } from './traffic-panel';
+import { api } from './api';
+import { usePolling } from './use-polling';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -89,7 +89,6 @@ type ProxyNode = {
   protocol: string;
   server: string;
   serverPort: number;
-  uriHint: string;
   sourceType: 'link' | 'manual' | 'json';
   adapterPort: number;
   weight: number;
@@ -101,7 +100,7 @@ type ProxyNode = {
   lastCheckedAt: string | null;
 };
 
-type ProxyGroup = {
+export type ProxyGroup = {
   id: string;
   name: string;
   regionCode: string;
@@ -156,18 +155,6 @@ type AppSettings = {
   logRetentionDays: number;
   uiLanguage: UiLanguage;
 };
-type TrafficPoint = {
-  createdAt: string;
-  bytesInPerSecond: number | null;
-  bytesOutPerSecond: number | null;
-  activeConnections: number;
-};
-type TrafficTrend = {
-  range: string;
-  label: string;
-  bucketSeconds: number;
-  points: TrafficPoint[];
-};
 type ProbeNodeResult = ProxyNode & {
   probe: {
     ok: boolean;
@@ -187,8 +174,15 @@ type ProbeReport = {
   results: ProbeNodeResult[];
 };
 
+type MaintenanceTask = {
+  lastSuccess: string | null;
+  failures: number;
+  error: string | null;
+};
+
 type AppState = {
   engine: {
+    maintenance?: { cleanup: MaintenanceTask; backup: MaintenanceTask };
     status: string;
     mode: string;
     haproxy: boolean;
@@ -202,6 +196,7 @@ type AppState = {
   groups: ProxyGroup[];
   recentEvents: RelayEvent[];
   runtimeLogs: RuntimeLog[];
+  overviewErrors: RuntimeLog[];
   settings: AppSettings;
 };
 
@@ -262,8 +257,6 @@ type NodeDraft = {
   json: string;
   manual: ManualNodeConfig;
 };
-
-const API_BASE = '/api';
 
 const modeLabels: Record<Mode, string> = {
   load_balance: '负载均衡',
@@ -355,20 +348,6 @@ const navItems: { id: View; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'settings', label: '系统设置', icon: SlidersHorizontal },
 ];
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  headers.set('Content-Type', 'application/json');
-  const url = new URL(`${API_BASE}${path}`, window.location.origin);
-  const response = await fetch(url, {
-    ...init,
-    headers,
-  });
-  const body = (await response.json().catch(() => ({}))) as { error?: string };
-  if (!response.ok)
-    throw new Error(body.error || `请求失败 (${response.status})`);
-  return body as T;
-}
-
 function toDraft(group: ProxyGroup): GroupDraft {
   return {
     name: group.name,
@@ -402,30 +381,25 @@ function nodePayload(draft: NodeDraft) {
   return { ...common, uri: draft.uri };
 }
 
-function formatBytes(value = 0) {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KB`;
-  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MB`;
-  return `${(value / 1024 ** 3).toFixed(2)} GB`;
-}
-
-function formatSpeed(mbps = 0) {
-  return mbps >= 1
-    ? `${mbps.toFixed(2)} Mbps`
-    : `${(mbps * 1000).toFixed(0)} Kbps`;
-}
-
-function formatTime(value: string | null) {
+const timeFormats = new Map<string, Intl.DateTimeFormat>();
+function formatTime(value: string | null, language?: string) {
   if (!value) return '尚未检测';
   const locale =
-    typeof document === 'undefined' ? 'en' : document.documentElement.lang;
-  return new Intl.DateTimeFormat(locale, {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  }).format(new Date(value));
+    language ??
+    (typeof document === 'undefined' ? 'en' : document.documentElement.lang);
+  let formatter = timeFormats.get(locale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(locale, {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    timeFormats.set(locale, formatter);
+  }
+  return formatter.format(new Date(value));
 }
 
 function StatusDot({ status }: { status: ProxyNode['healthStatus'] }) {
@@ -449,16 +423,19 @@ function SelectField({
   children,
   className,
   tone = 'light',
+  label,
 }: {
   value: string;
   onChange: (value: string) => void;
   children: React.ReactNode;
   className?: string;
   tone?: 'light' | 'dark';
+  label?: string;
 }) {
   return (
     <div className="relative w-full">
       <select
+        aria-label={label}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         className={cn(
@@ -482,12 +459,20 @@ function SelectField({
 
 export default function KitsuneGateDashboard() {
   const [state, setState] = useState<AppState | null>(null);
+  const [historyRefresh, setHistoryRefresh] = useState(0);
   const [view, setView] = useState<View>('overview');
   const [loading, setLoading] = useState(true);
+  const [disconnected, setDisconnected] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [groupSearch, setGroupSearch] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [newGroup, setNewGroup] = useState<GroupDraft>(emptyGroup);
-  const [details, setDetails] = useState<{ id: string | null; open: boolean }>({
+  const [details, setDetails] = useState<{
+    id: string | null;
+    open: boolean;
+    tab?: 'nodes' | 'health';
+  }>({
     id: null,
     open: false,
   });
@@ -514,33 +499,59 @@ export default function KitsuneGateDashboard() {
     [language],
   );
 
-  const loadState = useCallback(async (quiet = false) => {
-    if (!quiet) setLoading(true);
-    try {
-      setState(await api<AppState>('/state'));
-    } catch (error) {
-      toast.add({
-        title: '无法连接本地服务',
-        description:
-          error instanceof Error ? error.message : '请确认 API 已启动。',
-        type: 'error',
-      });
-    } finally {
-      if (!quiet) setLoading(false);
-    }
-  }, []);
+  const includeEvents = view === 'events';
+  const pollState = useCallback(
+    async (signal: AbortSignal, manual: boolean) => {
+      if (manual) setLoading(true);
+      try {
+        const next = await api<AppState>(
+          '/state?view=dashboard' + (includeEvents ? '&events=1' : ''),
+          { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) },
+        );
+        if (signal.aborted) return;
+        setState(next);
+        setDisconnected(false);
+      } catch {
+        if (!signal.aborted) setDisconnected(true);
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
+    },
+    [includeEvents],
+  );
+  const loadState = usePolling(
+    pollState,
+    (state?.settings.metricsSampleIntervalSeconds ?? 2) * 1000,
+  );
 
   useEffect(() => {
-    queueMicrotask(() => void loadState());
-    const timer = window.setInterval(
-      () => void loadState(true),
-      Math.max(
-        1000,
-        (state?.settings.metricsSampleIntervalSeconds ?? 2) * 1000,
-      ),
-    );
-    return () => window.clearInterval(timer);
-  }, [loadState, state?.settings.metricsSampleIntervalSeconds]);
+    if (!menuOpen) return;
+    function dismiss(event: PointerEvent | KeyboardEvent) {
+      if (event instanceof KeyboardEvent) {
+        if (event.key !== 'Escape') return;
+        document
+          .querySelector<HTMLButtonElement>('[aria-controls="navigation"]')
+          ?.focus();
+      } else if (
+        event.target instanceof Element &&
+        event.target.closest('aside')
+      )
+        return;
+      setMenuOpen(false);
+    }
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', dismiss);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('keydown', dismiss);
+    };
+  }, [menuOpen]);
+
+  function navigate(next: View) {
+    setMenuOpen(false);
+    setView(next);
+    window.scrollTo(0, 0);
+  }
 
   const selectedGroup =
     state?.groups.find((group) => group.id === details.id) ?? null;
@@ -574,20 +585,31 @@ export default function KitsuneGateDashboard() {
   );
   const enabledNodes = allNodes.filter(({ node }) => node.enabled);
   const totalNodes = enabledNodes.length;
-  const healthyNodes = enabledNodes.filter(
+  const healthy = enabledNodes.filter(
     ({ node }) => node.healthStatus === 'healthy',
-  ).length;
+  );
+  const measured = healthy.filter(({ node }) => node.latencyMs !== null);
+  const avgLatency = measured.length
+    ? Math.round(
+        measured.reduce((sum, { node }) => sum + (node.latencyMs ?? 0), 0) /
+          measured.length,
+      )
+    : null;
   const enabledGroups =
     state?.groups.filter((group) => group.enabled).length ?? 0;
-  const avgLatency = Math.round(
-    allNodes
-      .filter(({ node }) => node.latencyMs)
-      .reduce((sum, { node }) => sum + (node.latencyMs ?? 0), 0) /
-      Math.max(1, allNodes.filter(({ node }) => node.latencyMs).length),
-  );
+  const filteredGroups =
+    state?.groups.filter((group) =>
+      matches(
+        groupSearch,
+        group.name,
+        group.regionCode,
+        group.listenHost,
+        group.listenPort,
+      ),
+    ) ?? [];
 
-  function openDetails(group: ProxyGroup) {
-    setDetails({ id: group.id, open: true });
+  function openDetails(group: ProxyGroup, tab: 'nodes' | 'health' = 'nodes') {
+    setDetails({ id: group.id, open: true, tab });
     setGroupDraft(toDraft(group));
     setConfigPreview(null);
   }
@@ -605,7 +627,7 @@ export default function KitsuneGateDashboard() {
     setBusy(label);
     try {
       await api(path, init);
-      await loadState(true);
+      await loadState();
       toast.add({ title: success, type: 'success' });
       return true;
     } catch (error) {
@@ -697,7 +719,7 @@ export default function KitsuneGateDashboard() {
           : undefined,
       });
       setCheckReports([report]);
-      await loadState(true);
+      await loadState();
     } catch (error) {
       setCheckError(error instanceof Error ? error.message : '检测失败');
     } finally {
@@ -724,7 +746,7 @@ export default function KitsuneGateDashboard() {
           results: [result],
         },
       ]);
-      await loadState(true);
+      await loadState();
     } catch (error) {
       setCheckError(error instanceof Error ? error.message : '检测失败');
     } finally {
@@ -743,7 +765,7 @@ export default function KitsuneGateDashboard() {
         method: 'POST',
       });
       setCheckReports(result.groups);
-      await loadState(true);
+      await loadState();
     } catch (error) {
       setCheckError(error instanceof Error ? error.message : '检测失败');
     } finally {
@@ -807,7 +829,20 @@ export default function KitsuneGateDashboard() {
     }
   }
 
-  if (loading && !state) {
+  if (!state && disconnected) {
+    return (
+      <main className="grid min-h-dvh place-items-center">
+        <div role="alert" className="panel grid justify-items-center gap-4 p-8">
+          <WifiOff className="text-rose-600" />
+          <h1 className="font-semibold">无法连接本地服务</h1>
+          <Button onClick={loadState} disabled={loading}>
+            重试
+          </Button>
+        </div>
+      </main>
+    );
+  }
+  if (!state) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background text-muted-foreground">
         <Loader2 className="mr-2 size-5 animate-spin" />
@@ -816,121 +851,177 @@ export default function KitsuneGateDashboard() {
     );
   }
 
+  const running = state.engine.status === 'running' && !disconnected;
+  const engineLabel = disconnected
+    ? '连接中断'
+    : running
+      ? '引擎运行中'
+      : '引擎异常';
   return (
     <Toaster>
       <div
         data-localized-root
-        className="min-h-screen bg-[#f5f7fb] text-foreground lg:grid lg:grid-cols-[240px_1fr]"
+        className="min-h-dvh lg:grid lg:grid-cols-[216px_minmax(0,1fr)] xl:grid-cols-[232px_minmax(0,1fr)]"
       >
-        <aside className="border-b border-slate-200 bg-[#0d1c36] px-4 py-5 text-white lg:min-h-screen lg:border-r lg:border-b-0">
-          <div className="flex items-center gap-3 px-2">
-            <div className="flex size-10 items-center justify-center overflow-hidden rounded-xl shadow-lg shadow-blue-950/30">
-              <div
-                aria-hidden="true"
-                className="size-10 bg-contain bg-center bg-no-repeat"
-                style={{ backgroundImage: "url('/kitsunegate-mark.svg')" }}
-              />
-            </div>
-            <div>
-              <p className="font-semibold tracking-tight">KitsuneGate</p>
-              <p className="text-xs text-slate-400">HAProxy Control Plane</p>
-            </div>
+        <aside className="relative z-30 flex items-center justify-between bg-[#111c31] px-4 py-3 text-white lg:sticky lg:top-0 lg:h-dvh lg:flex-col lg:items-stretch lg:justify-start lg:overflow-y-auto lg:py-6">
+          <div className="flex items-center gap-2.5 lg:px-2">
+            <span
+              aria-hidden="true"
+              className="size-8 bg-contain bg-center bg-no-repeat lg:size-10"
+              style={{ backgroundImage: "url('/kitsunegate-mark.svg')" }}
+            />
+            <span className="text-lg font-semibold tracking-tight">
+              KitsuneGate
+            </span>
           </div>
-          <nav className="mt-7 grid grid-cols-2 gap-1 sm:grid-cols-6 lg:grid-cols-1">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => setView(item.id)}
-                  className={cn(
-                    'flex items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition',
-                    view === item.id
-                      ? 'bg-blue-500 text-white shadow-lg shadow-blue-950/20'
-                      : 'text-slate-300 hover:bg-white/8 hover:text-white',
-                  )}
-                >
-                  <Icon className="size-4" />
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-          <div className="mt-8 hidden rounded-2xl border border-white/10 bg-white/5 p-4 lg:block">
-            <div
+          <span className="ml-auto mr-3 flex items-center gap-2 text-xs text-slate-300 lg:hidden">
+            <i
               className={cn(
-                'flex items-center gap-2 text-xs font-medium',
-                state?.engine.status === 'running'
-                  ? 'text-emerald-300'
-                  : 'text-rose-300',
+                'size-2 rounded-full',
+                running ? 'bg-emerald-400' : 'bg-rose-400',
               )}
-            >
-              {state?.engine.status === 'running' ? (
-                <CheckCircle2 className="size-4" />
-              ) : (
-                <AlertTriangle className="size-4" />
-              )}
-              {state?.engine.status === 'running'
-                ? '真实引擎运行中'
-                : '引擎不可用'}
+            />
+            <span className="hidden min-[370px]:inline">{engineLabel}</span>
+          </span>
+          <button
+            type="button"
+            className="grid size-9 place-items-center rounded-lg hover:bg-white/10 lg:hidden"
+            aria-controls="navigation"
+            aria-expanded={menuOpen}
+            aria-label="导航"
+            onClick={() => setMenuOpen(!menuOpen)}
+          >
+            {menuOpen ? <X size={20} /> : <Menu size={20} />}
+          </button>
+          <nav
+            id="navigation"
+            className={cn(
+              'absolute inset-x-0 top-full grid-cols-2 gap-1 bg-[#111c31] px-3 pb-4 shadow-xl lg:static lg:mt-10 lg:grid lg:grid-cols-1 lg:gap-1.5 lg:p-0 lg:shadow-none',
+              menuOpen ? 'grid' : 'hidden',
+            )}
+          >
+            {navItems.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                aria-current={view === id ? 'page' : undefined}
+                onClick={() => navigate(id)}
+                className={cn(
+                  'flex min-h-11 items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors',
+                  view === id
+                    ? 'bg-[#294368] text-white [&_svg]:text-[#94cbff]'
+                    : 'text-[#b6c3d9] hover:bg-white/5 hover:text-white',
+                )}
+              >
+                <Icon className="size-[18px] shrink-0" />
+                {label}
+              </button>
+            ))}
+          </nav>
+          <div className="mt-auto hidden pt-8 lg:block">
+            <div className="space-y-2 border-t border-white/10 px-2 pt-5">
+              <div className="flex items-center gap-2.5 text-sm font-medium">
+                <i
+                  className={cn(
+                    'size-2 rounded-full',
+                    running ? 'bg-emerald-400' : 'bg-rose-400',
+                  )}
+                />
+                {engineLabel}
+              </div>
+              <div
+                className="text-xs leading-5 text-slate-400"
+                title={state.engine.version ?? ''}
+              >
+                {state.engine.version?.split(' ').slice(0, 2).join(' ') ||
+                  'Xray'}{' '}
+                ·{' '}
+                <span>
+                  {state.engine.balancer === 'builtin'
+                    ? 'KitsuneGate 内置均衡器'
+                    : 'HAProxy'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">{`每 ${state.settings.metricsSampleIntervalSeconds}s 采样`}</p>
             </div>
-            <p className="mt-2 text-xs leading-5 text-slate-400">
-              {state?.engine.status === 'running'
-                ? `Xray 已接管流量；${state.engine.balancer === 'builtin' ? '内置均衡器' : 'HAProxy'}负责端口分流。`
-                : state?.engine.lastError || '请检查运行日志。'}
-            </p>
           </div>
         </aside>
 
-        <main className="min-w-0 px-4 py-5 sm:px-7 lg:px-9 lg:py-8">
-          <header className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-2xl font-semibold tracking-tight">
-                  {navItems.find((item) => item.id === view)?.label}
-                </h1>
-                <Badge
-                  variant="outline"
-                  className={
-                    state?.engine.status === 'running'
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                      : 'border-rose-200 bg-rose-50 text-rose-700'
-                  }
-                >
-                  {state?.engine.status === 'running'
-                    ? '真实流量模式'
-                    : '引擎异常'}
-                </Badge>
-              </div>
-              <p className="mt-1 text-sm text-muted-foreground">
-                管理不同地区的监听端口、代理节点与切换策略
-              </p>
+        <main className="mx-auto w-full min-w-0 max-w-[1720px] px-3 py-4 sm:px-6 sm:py-6 xl:px-9 xl:py-8">
+          <header className="mb-5 flex flex-wrap items-center justify-between gap-3 sm:mb-6">
+            <div className="flex flex-wrap items-center gap-3">
+              <h1 className="text-xl font-semibold tracking-tight sm:text-[26px]">
+                {navItems.find((item) => item.id === view)?.label}
+              </h1>
+              {view === 'overview' && (
+                <span className="hidden border-l pl-3 text-sm text-muted-foreground sm:block">
+                  {`${enabledGroups} 个监听端口已启用`}
+                </span>
+              )}
             </div>
-            <div className="flex gap-2">
+            <div className="flex items-center gap-2">
               <Button
                 variant="outline"
-                onClick={() => void loadState()}
+                aria-label="刷新"
+                title="刷新"
+                onClick={() => {
+                  void loadState();
+                  setHistoryRefresh((n) => n + 1);
+                }}
                 disabled={loading}
               >
                 <RefreshCw
                   className={cn('size-4', loading && 'animate-spin')}
                 />
-                刷新
+                <span className="hidden sm:inline">刷新</span>
               </Button>
-              <Button onClick={() => setCreateOpen(true)}>
-                <Plus className="size-4" />
-                新建代理组
-              </Button>
+              {(view === 'overview' ||
+                view === 'groups' ||
+                view === 'nodes') && (
+                <Button
+                  onClick={() => setCreateOpen(true)}
+                  aria-label="新建代理组"
+                  title="新建代理组"
+                >
+                  <Plus className="size-4" />
+                  <span className="hidden sm:inline">新建代理组</span>
+                  <span className="hidden min-[370px]:inline sm:hidden">
+                    新建
+                  </span>
+                </Button>
+              )}
             </div>
           </header>
+          {!running && (
+            <div
+              role="alert"
+              className="mb-4 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800"
+            >
+              <AlertTriangle className="size-4 shrink-0" />
+              <strong>{engineLabel}</strong>
+              <span className="min-w-0 break-all">
+                {disconnected
+                  ? '当前显示上次成功获取的数据'
+                  : state.engine.lastError}
+              </span>
+            </div>
+          )}
+
+          {state?.engine.maintenance && (
+            <MaintenanceStatus
+              tasks={state.engine.maintenance}
+              showHealthy={view === 'settings'}
+              language={state.settings.uiLanguage}
+            />
+          )}
 
           {view === 'overview' && state && (
             <OverviewDashboard
               state={state}
-              enabledGroups={enabledGroups}
-              healthyNodes={healthyNodes}
+              healthyNodes={healthy.length}
               totalNodes={totalNodes}
               avgLatency={avgLatency}
+              historyRefresh={historyRefresh}
+              onLogs={() => navigate('events')}
               onReload={() =>
                 void mutate(
                   'engine-reload',
@@ -943,15 +1034,26 @@ export default function KitsuneGateDashboard() {
           )}
 
           {view === 'groups' && (
-            <section className="mt-6">
-              <div className="mb-3 flex items-center justify-between">
-                <h2 className="font-semibold">代理组</h2>
+            <section>
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <FilterInput
+                  value={groupSearch}
+                  onChange={setGroupSearch}
+                  placeholder="搜索代理组或端口"
+                />
                 <span className="text-xs text-muted-foreground">
-                  {`每 ${state?.settings.metricsSampleIntervalSeconds ?? 2} 秒自动刷新`}
+                  {`${filteredGroups.length} 条结果`}
                 </span>
               </div>
-              <div className="grid gap-4 xl:grid-cols-2 2xl:grid-cols-3">
-                {state?.groups.map((group) => (
+              {!filteredGroups.length && (
+                <Empty
+                  icon={ListTree}
+                  title="没有匹配的代理组"
+                  detail={groupSearch ? '请尝试其他关键词' : '新建代理组'}
+                />
+              )}
+              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+                {filteredGroups.map((group) => (
                   <GroupCard
                     key={group.id}
                     group={group}
@@ -1001,14 +1103,16 @@ export default function KitsuneGateDashboard() {
               groups={state?.groups ?? []}
               running={checkRunning}
               onTestAll={() => void testAllGroups()}
-              onOpen={openDetails}
+              onOpen={(group) => openDetails(group, 'health')}
             />
           )}
 
           {view === 'events' && (
             <EventList
               events={state?.recentEvents ?? []}
-              logs={state?.runtimeLogs ?? []}
+              logs={state.runtimeLogs}
+              refreshId={historyRefresh}
+              language={language}
               groups={state?.groups ?? []}
             />
           )}
@@ -1016,7 +1120,7 @@ export default function KitsuneGateDashboard() {
           {view === 'settings' && state && (
             <SettingsPanel
               settings={state.settings}
-              onSaved={() => loadState(true)}
+              onSaved={() => loadState()}
             />
           )}
         </main>
@@ -1055,16 +1159,18 @@ export default function KitsuneGateDashboard() {
               );
           }}
         >
-          <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
+          <SheetContent className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-2xl">
             {selectedGroup && groupDraft && (
               <>
-                <SheetHeader className="border-b">
+                <SheetHeader className="border-b pr-12">
                   <div className="flex items-center gap-3">
-                    <div className="flex size-10 items-center justify-center rounded-xl bg-blue-50 font-semibold text-blue-700">
+                    <div className="hidden size-8 shrink-0 items-center justify-center rounded-lg sm:flex bg-blue-50 font-semibold text-blue-700">
                       {selectedGroup.regionCode}
                     </div>
                     <div>
-                      <SheetTitle>{selectedGroup.name}</SheetTitle>
+                      <SheetTitle translate="no" className="break-all">
+                        {selectedGroup.name}
+                      </SheetTitle>
                       <SheetDescription>
                         {selectedGroup.listenHost}:{selectedGroup.listenPort} ·{' '}
                         {modeLabels[selectedGroup.mode]}
@@ -1072,8 +1178,12 @@ export default function KitsuneGateDashboard() {
                     </div>
                   </div>
                 </SheetHeader>
-                <Tabs defaultValue="nodes" className="px-4 pb-8">
-                  <TabsList className="mt-3 grid w-full grid-cols-4">
+                <Tabs
+                  key={selectedGroup.id}
+                  defaultValue={details.tab}
+                  className="min-w-0 px-3 pb-8 sm:px-5"
+                >
+                  <TabsList className="mt-1 grid w-full grid-cols-4">
                     <TabsTrigger value="nodes">节点</TabsTrigger>
                     <TabsTrigger value="settings">策略</TabsTrigger>
                     <TabsTrigger value="health">检测</TabsTrigger>
@@ -1081,7 +1191,8 @@ export default function KitsuneGateDashboard() {
                       value="config"
                       onClick={() => void loadPreview()}
                     >
-                      配置
+                      <span className="hidden sm:inline">配置</span>
+                      <span className="sm:hidden">配置文件</span>
                     </TabsTrigger>
                   </TabsList>
                   <TabsContent value="nodes" className="mt-4 space-y-3">
@@ -1104,48 +1215,56 @@ export default function KitsuneGateDashboard() {
                       </Button>
                     </div>
                     <DeferredNodeActions key={selectedGroup.id}>
-                      {selectedGroup.nodes.map((node) => (
-                        <NodeRow
-                          key={node.id}
-                          node={node}
-                          language={language}
-                          selectable={groupDraft.mode === 'fixed' && node.enabled}
-                          selected={fixedNodeId === node.id}
-                          busy={busy}
-                          onSelect={() =>
-                            setGroupDraft({
-                              ...groupDraft,
-                              selectedNodeId: node.id,
-                            })
-                          }
-                          onEdit={() => void openEditNode(node)}
-                          onToggle={() =>
-                            void mutate(
-                              `node-toggle-${node.id}`,
-                              `/nodes/${node.id}`,
-                              {
-                                method: 'PUT',
-                                body: JSON.stringify({ enabled: !node.enabled }),
-                              },
-                              node.enabled ? '节点已停用' : '节点已启用',
-                            )
-                          }
-                          onTest={() => void testNode(node)}
-                          onSpeed={() => setSpeedNode(node)}
-                          canMeasure={selectedGroup.enabled && node.enabled}
-                          onDelete={() => {
-                            if (
-                              window.confirm(t(`确定删除节点“${node.name}”吗？`))
-                            )
+                      <PagedRows rows={selectedGroup.nodes} size={12}>
+                        {(node) => (
+                          <NodeRow
+                            key={node.id}
+                            node={node}
+                            language={language}
+                            selectable={
+                              groupDraft.mode === 'fixed' && node.enabled
+                            }
+                            selected={fixedNodeId === node.id}
+                            busy={busy}
+                            onSelect={() =>
+                              setGroupDraft({
+                                ...groupDraft,
+                                selectedNodeId: node.id,
+                              })
+                            }
+                            onEdit={() => void openEditNode(node)}
+                            onToggle={() =>
                               void mutate(
-                                `node-delete-${node.id}`,
+                                `node-toggle-${node.id}`,
                                 `/nodes/${node.id}`,
-                                { method: 'DELETE' },
-                                '节点已删除',
-                              );
-                          }}
-                        />
-                      ))}
+                                {
+                                  method: 'PUT',
+                                  body: JSON.stringify({
+                                    enabled: !node.enabled,
+                                  }),
+                                },
+                                node.enabled ? '节点已停用' : '节点已启用',
+                              )
+                            }
+                            onTest={() => void testNode(node)}
+                            onSpeed={() => setSpeedNode(node)}
+                            canMeasure={selectedGroup.enabled && node.enabled}
+                            onDelete={() => {
+                              if (
+                                window.confirm(
+                                  t(`确定删除节点“${node.name}”吗？`),
+                                )
+                              )
+                                void mutate(
+                                  `node-delete-${node.id}`,
+                                  `/nodes/${node.id}`,
+                                  { method: 'DELETE' },
+                                  '节点已删除',
+                                );
+                            }}
+                          />
+                        )}
+                      </PagedRows>
                     </DeferredNodeActions>
                     {!selectedGroup.nodes.length && (
                       <Empty
@@ -1186,7 +1305,7 @@ export default function KitsuneGateDashboard() {
                   </TabsContent>
                   <TabsContent value="health" className="mt-4 space-y-4">
                     <HealthForm draft={groupDraft} onChange={setGroupDraft} />
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid gap-2 sm:grid-cols-2">
                       <Button
                         variant="outline"
                         onClick={() =>
@@ -1248,9 +1367,13 @@ export default function KitsuneGateDashboard() {
             name={speedNode.name}
             t={t}
             onClose={() => setSpeedNode(null)}
-            measure={(options, signal) => api<SpeedReport>(`/nodes/${speedNode.id}/speedtest`, {
-              method: 'POST', body: JSON.stringify(options), signal,
-            })}
+            measure={(options, signal) =>
+              api<SpeedReport>(`/nodes/${speedNode.id}/speedtest`, {
+                method: 'POST',
+                body: JSON.stringify(options),
+                signal,
+              })
+            }
           />
         )}
         <Dialog open={editNodeOpen} onOpenChange={setEditNodeOpen}>
@@ -1368,6 +1491,7 @@ function NodeEditor({
             </p>
           </div>
           <Switch
+            aria-label="启用此节点"
             checked={draft.enabled}
             onCheckedChange={(enabled) => onChange({ ...draft, enabled })}
           />
@@ -1806,7 +1930,7 @@ function Metric({
   icon: typeof Activity;
   label: string;
   value: string;
-  detail: string;
+  detail: ReactNode;
   tone: 'blue' | 'emerald' | 'violet' | 'amber';
 }) {
   const colors = {
@@ -1816,21 +1940,23 @@ function Metric({
     amber: 'bg-amber-50 text-amber-600',
   };
   return (
-    <article className="metric-card">
-      <div className="flex items-start justify-between">
-        <div>
-          <p className="text-xs font-medium text-muted-foreground">{label}</p>
-          <p className="mt-2 text-2xl font-semibold tracking-tight">{value}</p>
-          <p className="mt-1 text-xs text-muted-foreground">{detail}</p>
-        </div>
+    <article className="panel min-w-0 p-3 sm:p-4 xl:px-5">
+      <div className="flex items-center gap-2.5">
         <div
           className={cn(
-            'flex size-10 items-center justify-center rounded-xl',
+            'grid size-7 shrink-0 place-items-center rounded-lg',
             colors[tone],
           )}
         >
-          <Icon className="size-5" />
+          <Icon className="size-4" />
         </div>
+        <p className="text-[13px] font-medium text-slate-600">{label}</p>
+      </div>
+      <p className="my-1.5 break-words text-[17px] font-semibold tracking-tight tabular-nums min-[370px]:text-xl sm:text-2xl xl:text-[28px]">
+        {value}
+      </p>
+      <div className="text-[11px] leading-4 text-muted-foreground tabular-nums sm:text-xs sm:leading-5">
+        {detail}
       </div>
     </article>
   );
@@ -1838,22 +1964,21 @@ function Metric({
 
 function OverviewDashboard({
   state,
-  enabledGroups,
   healthyNodes,
   totalNodes,
   avgLatency,
+  historyRefresh,
+  onLogs,
   onReload,
 }: {
   state: AppState;
-  enabledGroups: number;
   healthyNodes: number;
   totalNodes: number;
-  avgLatency: number;
+  avgLatency: number | null;
+  historyRefresh: number;
+  onLogs: () => void;
   onReload: () => void;
 }) {
-  const [range, setRange] = useState('1h');
-  const [trend, setTrend] = useState<TrafficTrend | null>(null);
-  const [trendLoading, setTrendLoading] = useState(false);
   const speedIn = state.groups.reduce(
     (sum, group) => sum + group.stats.speedInMbps,
     0,
@@ -1863,123 +1988,22 @@ function OverviewDashboard({
     0,
   );
   const traffic = speedIn + speedOut;
-  const totalBytes = state.groups.reduce(
-    (sum, group) => sum + group.stats.bytesIn + group.stats.bytesOut,
-    0,
-  );
-  const errors = state.runtimeLogs
-    .filter((log) => log.level === 'error')
-    .slice(0, 4);
-
-  useEffect(() => {
-    let active = true;
-    async function loadTrend(quiet = false) {
-      if (!quiet) setTrendLoading(true);
-      try {
-        const result = await api<TrafficTrend>(
-          `/metrics/history?range=${range}`,
-        );
-        if (active) setTrend(result);
-      } catch {
-        // 状态轮询会自动重试，避免短暂重载时连续弹出错误提示。
-      } finally {
-        if (active && !quiet) setTrendLoading(false);
-      }
-    }
-    void loadTrend();
-    const timer = window.setInterval(
-      () => void loadTrend(true),
-      Math.max(1000, state.settings.metricsSampleIntervalSeconds * 1000),
-    );
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [range, state.settings.metricsSampleIntervalSeconds]);
-
-  const chartData = (trend?.points ?? []).map((point) => ({
-    time: new Date(point.createdAt).toLocaleTimeString(
-      state.settings.uiLanguage,
-      {
-        hour: '2-digit',
-        minute: '2-digit',
-        ...(range === '30m' || range === '1h' ? { second: '2-digit' } : {}),
-      },
-    ),
-    down:
-      point.bytesOutPerSecond === null
-        ? null
-        : (point.bytesOutPerSecond * 8) / 1_000_000,
-    up:
-      point.bytesInPerSecond === null
-        ? null
-        : (point.bytesInPerSecond * 8) / 1_000_000,
-  }));
-
+  const { engine } = state;
+  const cleanup = engine.maintenance?.cleanup;
+  const errors = state.overviewErrors ?? [];
   return (
-    <section className="mt-6 space-y-5">
-      <div
-        className={cn(
-          'overflow-hidden rounded-3xl p-6 text-white shadow-xl',
-          state.engine.status === 'running'
-            ? 'bg-[radial-gradient(circle_at_85%_10%,#2563eb_0%,#0d1c36_45%)] shadow-blue-200/40'
-            : 'bg-[radial-gradient(circle_at_85%_10%,#be123c_0%,#0d1c36_48%)] shadow-rose-200/40',
-        )}
-      >
-        <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-center">
-          <div>
-            <div className="flex items-center gap-2 text-sm text-slate-300">
-              <span
-                className={cn(
-                  'size-2.5 rounded-full',
-                  state.engine.status === 'running'
-                    ? 'bg-emerald-400 shadow-[0_0_12px_#34d399]'
-                    : 'bg-rose-400',
-                )}
-              />
-              {state.engine.status === 'running'
-                ? '真实数据平面在线'
-                : '数据平面异常'}
-            </div>
-            <h2 className="mt-3 text-2xl font-semibold">
-              {state.engine.status === 'running'
-                ? `${enabledGroups} 个监听端口已启用`
-                : state.engine.lastError || '真实引擎尚未启动'}
-            </h2>
-            <p className="mt-2 text-sm text-slate-300">
-              {state.engine.version || 'Xray 未就绪'} ·{' '}
-              {state.engine.balancer === 'builtin'
-                ? 'KitsuneGate 内置均衡器'
-                : 'HAProxy'}{' '}
-              · {`每 ${state.settings.metricsSampleIntervalSeconds}s 采样`}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-end gap-4">
-            <div className="text-right">
-              <p className="text-3xl font-semibold tabular-nums">
-                {formatSpeed(traffic)}
-              </p>
-              <div className="mt-1 flex gap-3 text-xs text-slate-300">
-                <span>↓ {formatSpeed(speedOut)}</span>
-                <span>↑ {formatSpeed(speedIn)}</span>
-              </div>
-            </div>
-            <Button
-              className="bg-white text-slate-900 hover:bg-slate-100"
-              onClick={onReload}
-            >
-              <RefreshCw />
-              重载引擎
-            </Button>
-          </div>
-        </div>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <section className="min-w-0 space-y-4 sm:space-y-5">
+      <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4 sm:gap-4">
         <Metric
           icon={TrendingUp}
-          label="实时双向吞吐"
+          label="实时吞吐"
           value={formatSpeed(traffic)}
-          detail={`下行 ${formatSpeed(speedOut)} · 上行 ${formatSpeed(speedIn)}`}
+          detail={
+            <span className="flex flex-wrap gap-x-2">
+              <span>↓ {formatSpeed(speedOut)}</span>
+              <span>↑ {formatSpeed(speedIn)}</span>
+            </span>
+          }
           tone="blue"
         />
         <Metric
@@ -1992,7 +2016,7 @@ function OverviewDashboard({
         <Metric
           icon={Gauge}
           label="平均延迟"
-          value={healthyNodes ? `${avgLatency} ms` : '—'}
+          value={avgLatency !== null ? `${avgLatency} ms` : '—'}
           detail="真实 HTTP 探测"
           tone="violet"
         />
@@ -2004,186 +2028,46 @@ function OverviewDashboard({
           tone="amber"
         />
       </div>
-      <div className="grid gap-5 xl:grid-cols-[1.6fr_1fr]">
-        <article className="rounded-2xl border bg-white p-5 shadow-sm">
-          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-            <div>
-              <h3 className="font-semibold">流量趋势</h3>
-              <p className="text-xs text-muted-foreground">
-                按真实采样间隔计算速率，长时段自动降采样
-              </p>
-            </div>
-            <div className="flex rounded-xl bg-slate-100 p-1">
-              {['30m', '1h', '6h', '12h', '24h', '7d'].map((item) => (
-                <button
-                  key={item}
-                  onClick={() => setRange(item)}
-                  className={cn(
-                    'whitespace-nowrap rounded-lg px-2 py-1.5 text-xs transition',
-                    range === item
-                      ? 'bg-white font-medium text-blue-700 shadow-sm'
-                      : 'text-slate-500 hover:text-slate-900',
-                  )}
-                >
-                  {item === '30m'
-                    ? '30分钟'
-                    : item === '1h'
-                      ? '1小时'
-                      : item === '6h'
-                        ? '6小时'
-                        : item === '12h'
-                          ? '12小时'
-                          : item === '24h'
-                            ? '24小时'
-                            : '7天'}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="mt-5 h-72 min-h-0 min-w-0">
-            {trendLoading ? (
-              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                <Loader2 className="mr-2 size-4 animate-spin" />
-                读取采样数据...
-              </div>
-            ) : chartData.length > 1 ? (
-              <ResponsiveContainer
-                width="100%"
-                height="100%"
-                minWidth={1}
-                minHeight={1}
-                initialDimension={{ width: 1, height: 288 }}
-              >
-                <AreaChart data={chartData}>
-                  <defs>
-                    <linearGradient id="downFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop
-                        offset="0%"
-                        stopColor="#2563eb"
-                        stopOpacity={0.32}
-                      />
-                      <stop offset="100%" stopColor="#2563eb" stopOpacity={0} />
-                    </linearGradient>
-                    <linearGradient id="upFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop
-                        offset="0%"
-                        stopColor="#10b981"
-                        stopOpacity={0.22}
-                      />
-                      <stop offset="100%" stopColor="#10b981" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid
-                    strokeDasharray="3 3"
-                    vertical={false}
-                    stroke="#e2e8f0"
-                  />
-                  <XAxis
-                    dataKey="time"
-                    axisLine={false}
-                    tickLine={false}
-                    minTickGap={32}
-                    tick={{ fontSize: 11, fill: '#94a3b8' }}
-                  />
-                  <Tooltip
-                    formatter={(value, name) => [
-                      `${Number(value).toFixed(3)} Mbps`,
-                      name === 'down' ? '下行' : '上行',
-                    ]}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="down"
-                    stroke="#2563eb"
-                    strokeWidth={2.3}
-                    fill="url(#downFill)"
-                    isAnimationActive={false}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="up"
-                    stroke="#10b981"
-                    strokeWidth={2.1}
-                    fill="url(#upFill)"
-                    isAnimationActive={false}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            ) : (
-              <Empty
-                icon={TrendingUp}
-                title="正在采集真实流量"
-                detail="代理端口产生流量后，这里会分别显示上行与下行速率。"
-              />
-            )}
-          </div>
-          <div className="mt-2 flex items-center justify-between text-[11px] text-muted-foreground">
-            <span>
-              <i className="mr-1 inline-block size-2 rounded-full bg-blue-600" />
-              下行{' '}
-              <i className="mr-1 ml-3 inline-block size-2 rounded-full bg-emerald-500" />
-              上行
-            </span>
-            <span>
-              {trend?.label ?? ''} · {`${trend?.bucketSeconds ?? 0}s 聚合粒度`}
-            </span>
-          </div>
-        </article>
-        <article className="rounded-2xl border bg-white p-5 shadow-sm">
-          <h3 className="font-semibold">端口流量排行</h3>
-          <p className="text-xs text-muted-foreground">
-            来自{' '}
-            {state.engine.balancer === 'haproxy'
-              ? 'HAProxy 前端'
-              : '内置均衡器'}{' '}
-            的真实累计字节计数
-          </p>
-          <div className="mt-5 space-y-4">
-            {[...state.groups]
-              .sort(
-                (a, b) =>
-                  b.stats.bytesIn +
-                  b.stats.bytesOut -
-                  a.stats.bytesIn -
-                  a.stats.bytesOut,
-              )
-              .map((group) => {
-                const groupBytes = group.stats.bytesIn + group.stats.bytesOut;
-                const width = totalBytes
-                  ? Math.max(3, (groupBytes / totalBytes) * 100)
-                  : 3;
-                return (
-                  <div key={group.id}>
-                    <div className="flex items-center justify-between text-sm">
-                      <span className="font-medium">
-                        :{group.listenPort} · {group.name}
-                      </span>
-                      <span>{formatBytes(groupBytes)}</span>
-                    </div>
-                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-100">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-blue-500 to-cyan-400"
-                        style={{ width: `${width}%` }}
-                      />
-                    </div>
-                    <div className="mt-1 flex justify-between text-[11px] text-muted-foreground">
-                      <span>{group.stats.connections} 活动连接</span>
-                      <span>
-                        ↓ {formatSpeed(group.stats.speedOutMbps)} · ↑{' '}
-                        {formatSpeed(group.stats.speedInMbps)}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-          </div>
-        </article>
+      <TrafficPanel
+        refreshId={historyRefresh}
+        groups={state.groups}
+        language={state.settings.uiLanguage}
+        interval={state.settings.metricsSampleIntervalSeconds}
+      />
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
+        <span className="lg:hidden">
+          {engine.version?.split(' ').slice(0, 2).join(' ') || 'Xray'} ·{' '}
+          <span>
+            {engine.balancer === 'builtin'
+              ? 'KitsuneGate 内置均衡器'
+              : 'HAProxy'}
+          </span>
+        </span>
+        {cleanup?.lastSuccess && !cleanup.error && (
+          <span className="flex items-center gap-1.5">
+            <CheckCircle2 className="size-4 text-emerald-600" />
+            最近清理{' '}
+            <time>
+              {formatTime(cleanup.lastSuccess, state.settings.uiLanguage)}
+            </time>
+          </span>
+        )}
+        <div className="ml-auto flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" size="sm" onClick={onLogs}>
+            <ListTree />
+            运行日志
+          </Button>
+          <Button variant="outline" size="sm" onClick={onReload}>
+            <RefreshCw />
+            重载引擎
+          </Button>
+        </div>
       </div>
       {errors.length > 0 && (
         <article className="rounded-2xl border border-rose-100 bg-rose-50/60 p-5">
           <div className="flex items-center gap-2 text-sm font-semibold text-rose-800">
             <AlertTriangle className="size-4" />
-            最近核心错误
+            本次启动后近一小时的错误
           </div>
           <div className="mt-3 grid gap-2 lg:grid-cols-2">
             {errors.map((log) => (
@@ -2292,7 +2176,9 @@ function ProbeResultPanel({
           <section key={report.groupId} className="rounded-xl border p-3">
             <div className="mb-3 flex items-center justify-between">
               <div>
-                <p className="text-sm font-medium">{report.groupName}</p>
+                <p translate="no" className="break-all text-sm font-medium">
+                  {report.groupName}
+                </p>
                 <p className="text-[11px] text-muted-foreground">
                   {report.probeUrl}
                 </p>
@@ -2322,7 +2208,12 @@ function ProbeResultPanel({
                       ) : (
                         <XCircle className="size-4 text-rose-600" />
                       )}
-                      <span className="text-sm font-medium">{result.name}</span>
+                      <span
+                        translate="no"
+                        className="break-all text-sm font-medium"
+                      >
+                        {result.name}
+                      </span>
                     </div>
                     <span
                       className={cn(
@@ -2382,14 +2273,20 @@ function GroupCard({
         !group.enabled && 'opacity-65',
       )}
     >
-      <div className="flex items-start justify-between p-5">
-        <div className="flex gap-3">
-          <div className="flex size-11 items-center justify-center rounded-xl bg-blue-50 text-sm font-bold text-blue-700">
+      <div className="flex items-center justify-between gap-2 p-4">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-sm font-semibold text-blue-700">
             {group.regionCode}
           </div>
-          <div>
-            <h3 className="font-semibold">{group.name}</h3>
-            <p className="mt-0.5 font-mono text-xs text-muted-foreground">
+          <div className="min-w-0">
+            <h3
+              translate="no"
+              title={group.name}
+              className="truncate font-semibold"
+            >
+              {group.name}
+            </h3>
+            <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
               {group.listenHost}:{group.listenPort}
             </p>
           </div>
@@ -2397,10 +2294,11 @@ function GroupCard({
         <Switch
           checked={group.enabled}
           onCheckedChange={onToggle}
+          disabled={busy === 'toggle-' + group.id}
           aria-label="启用代理组"
         />
       </div>
-      <div className="grid grid-cols-3 border-y bg-slate-50/70 px-5 py-3 text-center">
+      <div className="grid grid-cols-3 border-y bg-slate-50/70 px-2 py-3 text-center tabular-nums">
         <div>
           <p className="text-sm font-semibold">
             {group.stats.healthy}/{group.stats.total}
@@ -2416,14 +2314,17 @@ function GroupCard({
           <p className="text-[11px] text-muted-foreground">Mbps</p>
         </div>
       </div>
-      <div className="space-y-3 p-5">
+      <div className="space-y-3 p-4">
         <div className="flex items-center justify-between text-xs">
-          <span className="text-muted-foreground">
-            {modeLabels[group.mode]} · {modeDescriptions[group.mode]}
+          <span
+            title={modeDescriptions[group.mode]}
+            className="text-muted-foreground"
+          >
+            {modeLabels[group.mode]}
           </span>
           <span className="font-medium">{Math.round(ratio)}%</span>
         </div>
-        <div className="h-1.5 overflow-hidden rounded-full bg-slate-100">
+        <div className="h-1 overflow-hidden rounded-full bg-slate-100">
           <div
             className={cn(
               'h-full rounded-full',
@@ -2443,7 +2344,12 @@ function GroupCard({
             <Play />
             检测
           </Button>
-          <Button size="sm" className="flex-1" onClick={() => onDetails(group)}>
+          <Button
+            variant="outline"
+            size="sm"
+            className="flex-1 text-primary"
+            onClick={() => onDetails(group)}
+          >
             管理
             <ArrowRight />
           </Button>
@@ -2468,7 +2374,7 @@ function GroupForm({
       : draft.mode === 'fallback'
         ? '按节点“故障优先级”从小到大选择，主节点失败达到阈值后自动回退。'
         : draft.mode === 'latency_best'
-          ? '根据真实 HTTP 检测延迟选择节点，延迟容差在“检测”页设置。'
+          ? '其他节点连续两次快于当前节点且超过延迟容差时切换，两次切换至少间隔 60 秒。当前节点不可用时立即改选。'
           : '只使用节点页中手动选定的节点；选定节点不可用时连接会明确失败。';
   return (
     <div className="grid gap-4 sm:grid-cols-2">
@@ -2564,6 +2470,9 @@ function HealthForm({
     <>
       <Field label="检测地址（每行一个）">
         <span className="text-xs text-muted-foreground">
+          按顺序检测，任一地址成功即通过。可添加独立的备用地址。
+        </span>
+        <span className="text-xs text-muted-foreground">
           <span>可选预期 HTTP 状态码，例如</span>{' '}
           <code>https://example.org/check 204</code>
         </span>
@@ -2634,7 +2543,13 @@ function NumberField({
         type="number"
         min={min}
         max={max}
-        value={value}
+        required
+        aria-invalid={
+          !Number.isInteger(value) ||
+          value < min ||
+          (max !== undefined && value > max)
+        }
+        value={value === 0 && min > 0 ? '' : value}
         onChange={(e) => onChange(Number(e.target.value))}
       />
     </Field>
@@ -2648,10 +2563,10 @@ function Field({
   children: React.ReactNode;
 }) {
   return (
-    <div className="space-y-1.5">
-      <Label>{label}</Label>
+    <Label className="grid min-w-0 grid-cols-1 gap-2 leading-5">
+      <span>{label}</span>
       {children}
-    </div>
+    </Label>
   );
 }
 
@@ -2662,11 +2577,17 @@ function DeferredNodeActions({ children }: { children: ReactNode }) {
   useEffect(() => {
     // Give the browser a frame for node names and the current selection.
     let frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => startTransition(() => setReady(true)));
+      frame = requestAnimationFrame(() =>
+        startTransition(() => setReady(true)),
+      );
     });
     return () => cancelAnimationFrame(frame);
   }, []);
-  return <NodeActionsReady.Provider value={ready}>{children}</NodeActionsReady.Provider>;
+  return (
+    <NodeActionsReady.Provider value={ready}>
+      {children}
+    </NodeActionsReady.Provider>
+  );
 }
 
 function NodeActionBar({ children }: { children: ReactNode }) {
@@ -2728,7 +2649,13 @@ function NodeRow({
         >
           <div className="flex flex-wrap items-center gap-2">
             <StatusDot status={node.healthStatus} />
-            <span className="truncate text-sm font-medium">{node.name}</span>
+            <span
+              translate="no"
+              title={node.name}
+              className="truncate text-sm font-medium"
+            >
+              {node.name}
+            </span>
             <Badge variant="outline" className="bg-white text-[10px]">
               {sourceLabel}
             </Badge>
@@ -2745,7 +2672,7 @@ function NodeRow({
               node.lastError ? 'text-rose-600' : 'text-muted-foreground',
             )}
           >
-            {node.latencyMs
+            {node.latencyMs !== null
               ? `${node.latencyMs} ms`
               : node.lastError || '等待真实检测'}{' '}
             · <span>权重</span> {node.weight} · <span>优先级</span>{' '}
@@ -2755,7 +2682,8 @@ function NodeRow({
         <Switch
           checked={node.enabled}
           onCheckedChange={onToggle}
-          aria-label={translateUiText('启用节点', language)}
+          aria-label={translateUiText('启用此节点', language)}
+          disabled={busy === 'node-toggle-' + node.id}
         />
       </div>
       <NodeActionBar>
@@ -2772,7 +2700,12 @@ function NodeRow({
           <Play />
           真实检测
         </Button>
-        <Button variant="ghost" size="sm" disabled={!canMeasure} onClick={onSpeed}>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={!canMeasure}
+          onClick={onSpeed}
+        >
           <Gauge />
           节点测速
         </Button>
@@ -2787,6 +2720,81 @@ function NodeRow({
         </Button>
       </NodeActionBar>
     </div>
+  );
+}
+
+function matches(query: string, ...fields: (string | number)[]) {
+  const term = query.trim().toLowerCase();
+  return (
+    !term || fields.some((value) => String(value).toLowerCase().includes(term))
+  );
+}
+
+function FilterInput({
+  value,
+  onChange,
+  placeholder,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+}) {
+  return (
+    <div className="relative w-full sm:max-w-xs">
+      <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" />
+      <Input
+        type="search"
+        className="h-9 bg-white pl-9"
+        placeholder={placeholder}
+        aria-label={placeholder}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </div>
+  );
+}
+
+function PagedRows<T>({
+  rows,
+  size,
+  children,
+}: {
+  rows: T[];
+  size: number;
+  children: (row: T) => ReactNode;
+}) {
+  const [page, setPage] = useState(0);
+  const pages = Math.ceil(rows.length / size);
+  const current = Math.max(0, Math.min(page, pages - 1));
+  return (
+    <>
+      {pages > 1 && (
+        <div className="flex items-center justify-end gap-2 px-4 py-2 text-xs tabular-nums">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="上一页"
+            disabled={!current}
+            onClick={() => setPage(current - 1)}
+          >
+            <ChevronLeft />
+          </Button>
+          <span aria-live="polite">
+            {current + 1} / {pages}
+          </span>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="下一页"
+            disabled={current + 1 >= pages}
+            onClick={() => setPage(current + 1)}
+          >
+            <ChevronRight />
+          </Button>
+        </div>
+      )}
+      {rows.slice(current * size, (current + 1) * size).map(children)}
+    </>
   );
 }
 
@@ -2805,84 +2813,129 @@ function NodesTable({
   onSpeed: (node: ProxyNode) => void;
   onToggle: (node: ProxyNode) => void;
 }) {
+  const [search, setSearch] = useState('');
+  const filtered = rows.filter(({ group, node }) =>
+    matches(
+      search,
+      group.name,
+      group.regionCode,
+      group.listenPort,
+      node.name,
+      node.protocol,
+      node.server,
+      node.serverPort,
+    ),
+  );
   return (
-    <section className="mt-6 overflow-hidden rounded-2xl border bg-white shadow-sm">
-      <div className="border-b px-5 py-4">
-        <h2 className="font-semibold">全部节点</h2>
-        <p className="text-xs text-muted-foreground">
-          跨代理组查看、检测并修改完整节点配置
-        </p>
+    <section>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <FilterInput
+          value={search}
+          onChange={setSearch}
+          placeholder="搜索节点、代理组或地址"
+        />
+        <span className="text-xs text-muted-foreground">{`${filtered.length} 条结果`}</span>
       </div>
-      <div className="divide-y">
-        {rows.map(({ node, group }) => (
-          <div
-            key={node.id}
-            className="grid items-center gap-3 px-5 py-4 sm:grid-cols-[1.4fr_.8fr_.6fr_auto]"
-          >
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <StatusDot status={node.healthStatus} />
-                <span className="truncate text-sm font-medium">
-                  {node.name}
-                </span>
+      <div className="panel divide-y">
+        {!filtered.length && (
+          <Empty
+            icon={Network}
+            title="没有匹配的节点"
+            detail={search ? '请尝试其他关键词' : '请在代理组内添加节点'}
+          />
+        )}
+        <PagedRows rows={filtered} size={25} key={search}>
+          {({ node, group }) => (
+            <div
+              key={node.id}
+              className="grid grid-cols-[minmax(0,1fr)_minmax(0,.9fr)] items-center gap-2 px-3 py-3 hover:bg-slate-50 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(75px,.65fr)_auto] md:gap-4 md:px-5"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <StatusDot status={node.healthStatus} />
+                  <span
+                    className="truncate text-sm font-medium"
+                    translate="no"
+                    title={node.name}
+                  >
+                    {node.name}
+                  </span>
+                </div>
+                <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                  {node.server}:{node.serverPort}
+                </p>
               </div>
-              <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
-                {node.server}:{node.serverPort}
-              </p>
+              <div>
+                <p
+                  className="truncate text-sm"
+                  translate="no"
+                  title={group.name}
+                >
+                  {group.name}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  :{group.listenPort}
+                </p>
+              </div>
+              <div>
+                <p
+                  className={cn(
+                    'text-sm font-medium',
+                    node.healthStatus === 'unhealthy' && 'text-rose-600',
+                  )}
+                >
+                  {node.latencyMs !== null
+                    ? `${node.latencyMs} ms`
+                    : node.healthStatus === 'unhealthy'
+                      ? '检测失败'
+                      : '待检测'}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {node.protocol.toUpperCase()}
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-1">
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title="修改"
+                  onClick={() => onEdit(node)}
+                  disabled={busy === `edit-${node.id}`}
+                >
+                  <Pencil />
+                  <span className="sr-only">修改</span>
+                </Button>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title="真实检测"
+                  onClick={() => onTest(node)}
+                >
+                  <Play />
+                  <span className="sr-only">真实检测</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!group.enabled || !node.enabled}
+                  title="节点测速"
+                  aria-label="节点测速"
+                  className="max-md:size-7 max-md:p-0"
+                  onClick={() => onSpeed(node)}
+                >
+                  <Gauge />
+                  <span className="hidden md:inline">节点测速</span>
+                </Button>
+                <Switch
+                  aria-label="启用此节点"
+                  disabled={busy === 'node-toggle-' + node.id}
+                  checked={node.enabled}
+                  onCheckedChange={() => onToggle(node)}
+                />
+              </div>
             </div>
-            <div>
-              <p className="text-sm">{group.name}</p>
-              <p className="text-xs text-muted-foreground">
-                :{group.listenPort}
-              </p>
-            </div>
-            <div>
-              <p
-                className={cn(
-                  'text-sm font-medium',
-                  node.healthStatus === 'unhealthy' && 'text-rose-600',
-                )}
-              >
-                {node.latencyMs
-                  ? `${node.latencyMs} ms`
-                  : node.healthStatus === 'unhealthy'
-                    ? '检测失败'
-                    : '待检测'}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {node.protocol.toUpperCase()}
-              </p>
-            </div>
-            <div className="flex items-center justify-end gap-1">
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                onClick={() => onEdit(node)}
-                disabled={busy === `edit-${node.id}`}
-              >
-                <Pencil />
-                <span className="sr-only">修改</span>
-              </Button>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                onClick={() => onTest(node)}
-              >
-                <Play />
-                <span className="sr-only">真实检测</span>
-              </Button>
-              <Button size="sm" variant="ghost" disabled={!group.enabled || !node.enabled}
-                onClick={() => onSpeed(node)}>
-                <Gauge />
-                节点测速
-              </Button>
-              <Switch
-                checked={node.enabled}
-                onCheckedChange={() => onToggle(node)}
-              />
-            </div>
-          </div>
-        ))}
+          )}
+        </PagedRows>
       </div>
     </section>
   );
@@ -2910,58 +2963,49 @@ function HealthCenter({
   ).length;
   const percent = nodes.length ? Math.round((healthy / nodes.length) * 100) : 0;
   return (
-    <section className="mt-6 space-y-5">
-      <div className="overflow-hidden rounded-3xl bg-[#0d1c36] p-6 text-white shadow-xl shadow-slate-300/40">
-        <div className="flex flex-col justify-between gap-6 sm:flex-row sm:items-center">
+    <section className="space-y-4">
+      <div className="panel p-4 sm:p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <Badge className="border-white/10 bg-white/10 text-emerald-300">
+            <h2 className="text-lg font-semibold">{`全局健康度 ${percent}%`}</h2>
+            <p className="mt-1 text-xs text-muted-foreground">
               真实 HTTP/HTTPS 探测
-            </Badge>
-            <h2 className="mt-4 text-2xl font-semibold">
-              {`全局健康度 ${percent}%`}
-            </h2>
-            <p className="mt-2 max-w-lg text-sm leading-6 text-slate-300">
-              每次检测都穿过节点协议栈与远端服务器，失败结果会进入选路策略和运行日志。
             </p>
           </div>
-          <div className="flex items-center gap-5">
-            <div
-              className="relative flex size-28 items-center justify-center rounded-full"
-              style={{
-                background: `conic-gradient(#34d399 ${percent * 3.6}deg, rgba(255,255,255,.12) 0deg)`,
-              }}
-            >
-              <div className="flex size-20 flex-col items-center justify-center rounded-full bg-[#0d1c36]">
-                <span className="text-2xl font-semibold">{healthy}</span>
-                <span className="text-[11px] text-slate-400">
-                  {`健康 / ${nodes.length}`}
-                </span>
-              </div>
-            </div>
-            <Button
-              className="bg-white text-slate-900 hover:bg-slate-100"
-              onClick={onTestAll}
-              disabled={running}
-            >
-              {running ? <Loader2 className="animate-spin" /> : <Play />}
-              检测全部
-            </Button>
-          </div>
+          <Button onClick={onTestAll} disabled={running}>
+            {running ? <Loader2 className="animate-spin" /> : <Play />}检测全部
+          </Button>
         </div>
-        <div className="mt-6 grid grid-cols-3 gap-3 border-t border-white/10 pt-5">
+        <div className="mt-4 flex h-1.5 overflow-hidden rounded-full bg-slate-100">
+          <div className="bg-emerald-500" style={{ width: percent + '%' }} />
+          <div
+            className="bg-rose-500"
+            style={{
+              width:
+                ((nodes.length - healthy - unknown) / (nodes.length || 1)) *
+                  100 +
+                '%',
+            }}
+          />
+          <div
+            className="bg-amber-400"
+            style={{ width: (unknown / (nodes.length || 1)) * 100 + '%' }}
+          />
+        </div>
+        <div className="mt-4 grid grid-cols-3 gap-3">
           <div>
-            <p className="text-xl font-semibold text-emerald-300">{healthy}</p>
-            <p className="text-xs text-slate-400">健康节点</p>
+            <strong className="text-xl text-emerald-700">{healthy}</strong>
+            <p className="text-xs text-muted-foreground">健康节点</p>
           </div>
           <div>
-            <p className="text-xl font-semibold text-rose-300">
+            <strong className="text-xl text-rose-700">
               {nodes.length - healthy - unknown}
-            </p>
-            <p className="text-xs text-slate-400">确认故障</p>
+            </strong>
+            <p className="text-xs text-muted-foreground">确认故障</p>
           </div>
           <div>
-            <p className="text-xl font-semibold text-amber-300">{unknown}</p>
-            <p className="text-xs text-slate-400">阈值观察中</p>
+            <strong className="text-xl text-amber-700">{unknown}</strong>
+            <p className="text-xs text-muted-foreground">阈值观察中</p>
           </div>
         </div>
       </div>
@@ -2975,18 +3019,24 @@ function HealthCenter({
               .sort((a, b) => String(a).localeCompare(String(b)))
               .at(-1) ?? null;
           return (
-            <article
-              key={group.id}
-              className="rounded-2xl border bg-white p-5 shadow-sm"
-            >
-              <div className="flex items-start justify-between">
-                <div className="flex items-center gap-3">
+            <article key={group.id} className="panel min-w-0 p-4 sm:p-5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-3">
                   <div className="flex size-11 items-center justify-center rounded-xl bg-blue-50 font-bold text-blue-700">
                     {group.regionCode}
                   </div>
-                  <div>
-                    <p className="font-semibold">{group.name}</p>
-                    <p className="text-xs text-muted-foreground">
+                  <div className="min-w-0">
+                    <p
+                      translate="no"
+                      title={group.name}
+                      className="truncate font-semibold"
+                    >
+                      {group.name}
+                    </p>
+                    <p
+                      className="truncate text-xs text-muted-foreground"
+                      title={group.probeUrls.join('\n')}
+                    >
                       {group.probeUrls[0]}
                     </p>
                   </div>
@@ -3021,7 +3071,13 @@ function HealthCenter({
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <StatusDot status={node.healthStatus} />
-                      <span className="truncate text-xs">{node.name}</span>
+                      <span
+                        translate="no"
+                        title={node.name}
+                        className="truncate text-sm"
+                      >
+                        {node.name}
+                      </span>
                     </div>
                     <span
                       className={cn(
@@ -3029,7 +3085,7 @@ function HealthCenter({
                         node.healthStatus === 'unhealthy' && 'text-rose-600',
                       )}
                     >
-                      {node.latencyMs
+                      {node.latencyMs !== null
                         ? `${node.latencyMs} ms`
                         : node.healthStatus === 'unhealthy'
                           ? '失败'
@@ -3051,11 +3107,15 @@ function HealthCenter({
   );
 }
 
-function EventList({
+const EventList = memo(function EventList({
   events,
   logs,
   groups,
+  refreshId,
+  language,
 }: {
+  refreshId: number;
+  language: UiLanguage;
   events: RelayEvent[];
   logs: RuntimeLog[];
   groups: ProxyGroup[];
@@ -3066,9 +3126,16 @@ function EventList({
   const [filteredLogs, setFilteredLogs] = useState(logs);
   const [loadingLogs, setLoadingLogs] = useState(false);
 
+  const [tab, setTab] = useState('logs');
+  const [failed, setFailed] = useState(false);
+  // Polling deserializes a new array every tick. Request retained logs only
+  // when its head changes, a filter changes, or the user explicitly refreshes.
+  const revision = logs[0]?.id;
   useEffect(() => {
-    let active = true;
-    const timer = window.setTimeout(async () => {
+    if (tab !== 'logs') return;
+    const controller = new AbortController();
+    let timer = window.setTimeout(load, 220);
+    async function load() {
       setLoadingLogs(true);
       try {
         const params = new URLSearchParams({
@@ -3077,30 +3144,41 @@ function EventList({
           search,
           limit: '500',
         });
-        const result = await api<{ logs: RuntimeLog[] }>(`/logs?${params}`);
-        if (active) setFilteredLogs(result.logs);
+        const result = await api<{ logs: RuntimeLog[] }>(`/logs?${params}`, {
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(15000),
+          ]),
+        });
+        if (!controller.signal.aborted) {
+          setFilteredLogs(result.logs);
+          setFailed(false);
+        }
       } catch {
-        // 保留上一次日志结果，下一轮状态刷新时自动重试。
+        if (!controller.signal.aborted) {
+          setFailed(true);
+          timer = window.setTimeout(load, 5000);
+        }
       } finally {
-        if (active) setLoadingLogs(false);
+        if (!controller.signal.aborted) setLoadingLogs(false);
       }
-    }, 250);
+    }
     return () => {
-      active = false;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [level, source, search, logs]);
+  }, [level, source, search, revision, refreshId, tab]);
 
   return (
-    <section className="mt-6">
-      <Tabs defaultValue="logs">
+    <section>
+      <Tabs value={tab} onValueChange={(value) => setTab(String(value))}>
         <TabsList>
           <TabsTrigger value="logs">核心运行日志</TabsTrigger>
           <TabsTrigger value="events">配置与检测事件</TabsTrigger>
         </TabsList>
         <TabsContent
           value="logs"
-          className="mt-4 overflow-hidden rounded-2xl border bg-[#0b1426] shadow-sm"
+          className="mt-2 overflow-hidden rounded-xl border bg-[#111c31] text-slate-200"
         >
           <div className="border-b border-white/10 p-5 text-white">
             <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
@@ -3115,7 +3193,12 @@ function EventList({
               </Badge>
             </div>
             <div className="mt-4 grid gap-2 sm:grid-cols-[160px_160px_1fr]">
-              <SelectField value={source} onChange={setSource} tone="dark">
+              <SelectField
+                label="全部来源"
+                value={source}
+                onChange={setSource}
+                tone="dark"
+              >
                 <option value="all">全部来源</option>
                 <option value="xray">代理核心 · Xray</option>
                 <option value="sing-box">sing-box (legacy)</option>
@@ -3124,7 +3207,12 @@ function EventList({
                 <option value="engine">运行管理器</option>
                 <option value="balancer">内置均衡器</option>
               </SelectField>
-              <SelectField value={level} onChange={setLevel} tone="dark">
+              <SelectField
+                label="全部等级"
+                value={level}
+                onChange={setLevel}
+                tone="dark"
+              >
                 <option value="all">全部等级</option>
                 <option value="debug">DEBUG</option>
                 <option value="info">INFO</option>
@@ -3142,34 +3230,47 @@ function EventList({
               </div>
             </div>
           </div>
-          <div className="max-h-[680px] divide-y divide-white/5 overflow-auto">
-            {filteredLogs.map((log) => (
-              <div
-                key={log.id}
-                className="grid gap-2 px-5 py-3 font-mono text-xs sm:grid-cols-[70px_90px_1fr_135px]"
-              >
-                <span
-                  className={cn(
-                    'font-semibold uppercase',
-                    log.level === 'error'
-                      ? 'text-rose-400'
-                      : log.level === 'warning'
-                        ? 'text-amber-300'
-                        : log.level === 'debug'
-                          ? 'text-violet-300'
-                          : 'text-emerald-400',
-                  )}
+          {failed && (
+            <p role="alert" className="px-5 py-2 text-sm text-amber-300">
+              日志更新失败，正在重试
+            </p>
+          )}
+          <div className="divide-y divide-white/10">
+            <PagedRows
+              rows={filteredLogs}
+              size={50}
+              key={JSON.stringify([source, level, search])}
+            >
+              {(log) => (
+                <div
+                  key={log.id}
+                  className="grid gap-2 px-5 py-3 font-mono text-xs sm:grid-cols-[70px_90px_1fr_135px]"
                 >
-                  {log.level}
-                </span>
-                <span className="text-blue-300">{log.source}</span>
-                <span className="break-all text-slate-300">{log.message}</span>
-                <span className="text-right text-slate-500">
-                  {formatTime(log.createdAt)}
-                </span>
-              </div>
-            ))}
-            {!filteredLogs.length && (
+                  <span
+                    className={cn(
+                      'font-semibold uppercase',
+                      log.level === 'error'
+                        ? 'text-rose-400'
+                        : log.level === 'warning'
+                          ? 'text-amber-300'
+                          : log.level === 'debug'
+                            ? 'text-violet-300'
+                            : 'text-emerald-400',
+                    )}
+                  >
+                    {log.level}
+                  </span>
+                  <span className="text-blue-300">{log.source}</span>
+                  <span translate="no" className="break-all text-slate-200">
+                    {log.message}
+                  </span>
+                  <span className="text-right text-slate-400">
+                    {formatTime(log.createdAt, language)}
+                  </span>
+                </div>
+              )}
+            </PagedRows>
+            {!filteredLogs.length && !loadingLogs && (
               <Empty
                 icon={Activity}
                 title="没有匹配日志"
@@ -3210,9 +3311,16 @@ function EventList({
                     )}
                   </div>
                   <div className="min-w-0">
-                    <p className="text-sm">{event.message}</p>
+                    <p translate="no" className="break-all text-sm">
+                      {event.message}
+                    </p>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      {group?.name ?? '系统'} · {formatTime(event.createdAt)}
+                      {group ? (
+                        <span translate="no">{group.name}</span>
+                      ) : (
+                        '系统'
+                      )}{' '}
+                      · {formatTime(event.createdAt, language)}
                     </p>
                   </div>
                 </div>
@@ -3221,6 +3329,55 @@ function EventList({
           </div>
         </TabsContent>
       </Tabs>
+    </section>
+  );
+});
+
+function MaintenanceStatus({
+  tasks,
+  showHealthy,
+  language,
+}: {
+  tasks: NonNullable<AppState['engine']['maintenance']>;
+  showHealthy: boolean;
+  language: UiLanguage;
+}) {
+  const rows = (['cleanup', 'backup'] as const).filter(
+    (key) => showHealthy || tasks[key].error,
+  );
+  if (!rows.length) return null;
+  return (
+    <section className="panel mb-4 grid gap-3 p-5 text-sm sm:grid-cols-2">
+      <h2 className="col-span-full flex items-center gap-2 font-semibold">
+        <ShieldCheck className="size-4" />
+        数据库维护
+      </h2>
+      {rows.map((key) => {
+        const task = tasks[key];
+        return (
+          <div key={key}>
+            <div className="flex flex-wrap items-center gap-2 text-[13px]">
+              <span>{key === 'cleanup' ? '上次成功清理' : '最近有效备份'}</span>
+              <span className="text-muted-foreground">
+                {task.lastSuccess
+                  ? new Date(task.lastSuccess).toLocaleString(language)
+                  : '暂无记录'}
+              </span>
+            </div>
+            {task.error && (
+              <div
+                role="alert"
+                className="mt-1 flex items-start gap-2 break-all text-red-600"
+              >
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                <span>连续失败次数</span>
+                <span>{task.failures}</span>
+                <span>{task.error}</span>
+              </div>
+            )}
+          </div>
+        );
+      })}
     </section>
   );
 }
@@ -3234,6 +3391,13 @@ function SettingsPanel({
 }) {
   const [draft, setDraft] = useState(settings);
   const [saving, setSaving] = useState(false);
+  const valid = [
+    [draft.metricsSampleIntervalSeconds, 60],
+    [draft.metricsRetentionDays, 30],
+    [draft.logRetentionDays, 90],
+  ].every(
+    ([value, max]) => Number.isInteger(value) && value >= 1 && value <= max,
+  );
 
   async function save() {
     setSaving(true);
@@ -3261,24 +3425,11 @@ function SettingsPanel({
   }
 
   return (
-    <section className="mt-6 space-y-5">
-      <div className="overflow-hidden rounded-3xl bg-[radial-gradient(circle_at_90%_0%,#4f46e5_0%,#111c35_45%)] p-6 text-white shadow-xl shadow-indigo-200/40">
-        <div className="flex items-center gap-4">
-          <div className="flex size-12 items-center justify-center rounded-2xl bg-white/10">
-            <SlidersHorizontal className="size-6 text-indigo-200" />
-          </div>
-          <div>
-            <h2 className="text-xl font-semibold">采集与存储策略</h2>
-            <p className="mt-1 text-sm text-slate-300">
-              修改后无需重启容器；核心配置会自动安全重载。
-            </p>
-          </div>
-        </div>
-      </div>
-      <div className="grid gap-5 xl:grid-cols-3">
-        <article className="rounded-2xl border bg-white p-6 shadow-sm">
-          <div className="flex items-start gap-3">
-            <div className="flex size-10 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
+    <section className="space-y-4">
+      <div className="grid gap-4 xl:grid-cols-3">
+        <article className="panel p-5">
+          <div className="flex items-start gap-3 xl:min-h-16">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-600">
               <TrendingUp className="size-5" />
             </div>
             <div>
@@ -3312,14 +3463,13 @@ function SettingsPanel({
               }
             />
             <p className="-mt-3 text-xs leading-5 text-muted-foreground">
-              支持 1–30 天；趋势查询会依据时间范围自动使用 5 秒至 30
-              分钟的聚合粒度。
+              支持 1–30 天，趋势图按所选时段自动调整聚合粒度。
             </p>
           </div>
         </article>
-        <article className="rounded-2xl border bg-white p-6 shadow-sm">
-          <div className="flex items-start gap-3">
-            <div className="flex size-10 items-center justify-center rounded-xl bg-violet-50 text-violet-600">
+        <article className="panel p-5">
+          <div className="flex items-start gap-3 xl:min-h-16">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-violet-50 text-violet-600">
               <Activity className="size-5" />
             </div>
             <div>
@@ -3363,9 +3513,9 @@ function SettingsPanel({
             </p>
           </div>
         </article>
-        <article className="rounded-2xl border bg-white p-6 shadow-sm">
-          <div className="flex items-start gap-3">
-            <div className="flex size-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
+        <article className="panel p-5">
+          <div className="flex items-start gap-3 xl:min-h-16">
+            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
               <Languages className="size-5" />
             </div>
             <div>
@@ -3396,14 +3546,14 @@ function SettingsPanel({
           </div>
         </article>
       </div>
-      <div className="flex items-center justify-between rounded-2xl border bg-white p-5 shadow-sm">
+      <div className="panel flex flex-wrap items-center justify-between gap-4 p-5">
         <div>
           <p className="text-sm font-medium">当前预计刷新延迟</p>
           <p className="text-xs text-muted-foreground">
             页面刷新会跟随采样间隔，最低约 1 秒。
           </p>
         </div>
-        <Button onClick={() => void save()} disabled={saving}>
+        <Button onClick={() => void save()} disabled={saving || !valid}>
           {saving ? <Loader2 className="animate-spin" /> : <Save />}保存并应用
         </Button>
       </div>
@@ -3459,7 +3609,12 @@ function ConfigPreview({
           </button>
         </div>
         <div className="flex gap-1">
-          <Button variant="ghost" size="sm" onClick={onReload}>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label="刷新"
+            onClick={onReload}
+          >
             <RefreshCw />
           </Button>
           <Button

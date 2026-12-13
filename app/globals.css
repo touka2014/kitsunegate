@@ -53,18 +53,18 @@ body {
 }
 
 :root {
-  --background: oklch(0.975 0.006 255);
+  --background: #f5f7fb;
   --foreground: oklch(0.245 0.028 260);
   --card: oklch(0.998 0.002 255);
   --card-foreground: oklch(0.245 0.028 260);
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.145 0 0);
-  --primary: oklch(0.56 0.19 258);
+  --primary: #245bdc;
   --primary-foreground: oklch(0.985 0 0);
   --secondary: oklch(0.955 0.012 255);
   --secondary-foreground: oklch(0.3 0.04 260);
   --muted: oklch(0.958 0.008 255);
-  --muted-foreground: oklch(0.54 0.035 260);
+  --muted-foreground: #596a82;
   --accent: oklch(0.935 0.028 255);
   --accent-foreground: oklch(0.39 0.11 258);
   --destructive: oklch(0.577 0.245 27.325);
@@ -76,7 +76,7 @@ body {
   --chart-3: oklch(0.439 0 0);
   --chart-4: oklch(0.371 0 0);
   --chart-5: oklch(0.269 0 0);
-  --radius: 0.75rem;
+  --radius: 0.55rem;
   --sidebar: oklch(0.992 0.004 255);
   --sidebar-foreground: oklch(0.245 0.028 260);
   --sidebar-primary: oklch(0.56 0.19 258);
@@ -88,12 +88,56 @@ body {
 }
 
 @layer components {
-  .metric-card {
-    @apply rounded-2xl border border-border/80 bg-card p-4 shadow-[0_1px_2px_rgba(15,23,42,.03)];
-  }
-
+  .panel,
   .pool-card {
-    @apply rounded-[20px] border border-border/80 bg-card p-5 shadow-[0_8px_30px_rgba(30,64,175,.055)] transition duration-200 hover:-translate-y-0.5 hover:border-blue-200 hover:shadow-[0_14px_38px_rgba(30,64,175,.085)];
+    @apply rounded-xl border border-[#e0e6ef] bg-white shadow-[0_2px_4px_rgba(20,35,60,.025)];
+  }
+  .pool-card {
+    @apply transition-colors hover:border-blue-300;
+  }
+  button:enabled,
+  [role='switch']:not([aria-disabled='true']) {
+    cursor: pointer;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  [data-slot='dialog-content'] {
+    max-height: 92dvh;
+    overflow-y: auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  [data-slot='dialog-header'] {
+    padding-right: 2rem;
+    overflow-wrap: anywhere;
+  }
+  [data-slot='tabs-list'] {
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 639px) {
+  [data-slot='tabs-list'][data-orientation='horizontal'] {
+    height: auto;
+    min-height: 2.5rem;
+  }
+  [data-slot='tabs-trigger'] {
+    white-space: normal;
+    font-size: 0.75rem;
+    overflow-wrap: anywhere;
+  }
+  [data-slot='tabs-trigger'] svg {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0s !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
   }
 }
 

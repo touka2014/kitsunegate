@@ -139,7 +139,22 @@ try {
     201,
   );
   const usConfig = await api('/nodes/' + usNode.id + '/config');
+  // Polling should not need decrypted link labels or retained log payloads.
+  const dashboard = await api('/state?view=dashboard');
+  const activity = await api('/state?view=dashboard&events=1');
   const before = await state();
+  const findUS = (view) =>
+    view.groups
+      .find((g) => g.id === 'grp_us')
+      .nodes.find((n) => n.id === usNode.id);
+  assert.deepEqual(dashboard.runtimeLogs, []);
+  assert.deepEqual(dashboard.recentEvents, []);
+  assert.ok(activity.recentEvents.length);
+  assert.ok(findUS(before).uriHint);
+  for (const view of [dashboard, activity]) {
+    assert.equal(findUS(view).name, findUS(before).name);
+    assert.equal('uriHint' in findUS(view), false);
+  }
   const originalUS = before.groups.find((g) => g.id === 'grp_us');
   curl = spawn('curl', [
     '--silent',

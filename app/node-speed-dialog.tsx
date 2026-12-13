@@ -138,7 +138,7 @@ export function NodeSpeedDialog({
         <DialogHeader>
           <DialogTitle>{t('节点测速')}</DialogTitle>
           <DialogDescription>
-            <span className="font-medium">{name}</span>
+            <span translate="no" className="break-all font-medium">{name}</span>
           </DialogDescription>
         </DialogHeader>
         <form

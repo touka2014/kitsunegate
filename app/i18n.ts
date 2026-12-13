@@ -22,6 +22,22 @@ type LocalizedValues = [
 ];
 
 const phrases: Record<string, LocalizedValues> = {
+  配置文件: ['Config', '設定', 'Config', '설정'],
+  新建: ['New', '作成', 'Créer', '추가'],
+  导航: ['Navigation', 'ナビゲーション', 'Navigation', '탐색'],
+  连接中断: ['Disconnected', '接続が切れました', 'Déconnecté', '연결 끊김'],
+  当前显示上次成功获取的数据: ['Showing the last available data', '前回のデータを表示しています', 'Dernières données disponibles', '마지막으로 받은 데이터를 표시합니다'],
+  引擎运行中: ['Engine online', 'エンジン稼働中', 'Moteur actif', '엔진 실행 중'],
+  实时吞吐: ['Throughput', 'スループット', 'Débit en direct', '실시간 처리량'],
+  搜索代理组或端口: ['Find a group or port', 'グループまたはポートを検索', 'Rechercher un groupe ou un port', '그룹 또는 포트 검색'],
+  '搜索节点、代理组或地址': ['Find a node, group or address', 'ノード、グループ、アドレスを検索', 'Rechercher un nœud, groupe ou hôte', '노드, 그룹 또는 주소 검색'],
+  没有匹配的代理组: ['No groups found', 'グループが見つかりません', 'Aucun groupe trouvé', '그룹을 찾을 수 없습니다'],
+  没有匹配的节点: ['No nodes found', 'ノードが見つかりません', 'Aucun nœud trouvé', '노드를 찾을 수 없습니다'],
+  请在代理组内添加节点: ['Add a node in Proxy groups', 'プロキシグループでノードを追加してください', 'Ajoutez un nœud dans Groupes proxy', '프록시 그룹에 노드를 추가하세요'],
+  请尝试其他关键词: ['Try another search', '別のキーワードで検索してください', 'Essayez une autre recherche', '다른 검색어를 입력하세요'],
+  上一页: ['Previous page', '前のページ', 'Page précédente', '이전 페이지'],
+  下一页: ['Next page', '次のページ', 'Page suivante', '다음 페이지'],
+  '日志更新失败，正在重试': ['Log refresh failed. Retrying…', 'ログの更新に失敗しました。再試行中…', 'Échec de la mise à jour. Nouvel essai…', '로그 갱신 실패. 다시 시도 중…'],
   节点测速: ['Speed test', '速度テスト', 'Test de débit', '속도 측정'],
   下载测速源: ['Download source', 'ダウンロード測定先', 'Source du téléchargement', '다운로드 측정 대상'],
   自定义下载地址: ['Custom URL', 'カスタム URL', 'URL personnalisée', '사용자 지정 URL'],
@@ -89,7 +105,7 @@ const phrases: Record<string, LocalizedValues> = {
   运行日志: ['Runtime logs', '実行ログ', 'Journaux d’exécution', '런타임 로그'],
   系统设置: ['Settings', 'システム設定', 'Paramètres système', '시스템 설정'],
   系统: ['System', 'システム', 'Système', '시스템'],
-  管理: ['Management', '管理', 'Gestion', '관리'],
+  管理: ['Manage', '管理', 'Gestion', '관리'],
   刷新: ['Refresh', '更新', 'Actualiser', '새로고침'],
   新建代理组: [
     'New proxy group',
@@ -920,11 +936,89 @@ const phrases: Record<string, LocalizedValues> = {
       'Choisissez de 1 à 60 secondes. Une seconde est plus réactive mais augmente les écritures SQLite et la charge HAProxy.',
       '1~60초를 선택할 수 있습니다. 1초가 가장 실시간에 가깝지만 SQLite 쓰기와 HAProxy 소켓 부하가 늘어납니다.',
     ],
-  '支持 1–30 天；趋势查询会依据时间范围自动使用 5 秒至 30 分钟的聚合粒度。': [
-    'Retain 1–30 days. Trend queries automatically use 5-second to 30-minute buckets.',
-    '1～30 日保存できます。期間に応じて 5 秒～30 分の間隔で自動集計します。',
-    'Conservez de 1 à 30 jours. Les tendances utilisent automatiquement des intervalles de 5 secondes à 30 minutes.',
-    '1~30일 보관할 수 있으며 기간에 따라 5초~30분 단위로 자동 집계합니다.',
+  最近清理: [
+    'Last cleanup',
+    '最終クリーンアップ',
+    'Dernier nettoyage',
+    '최근 정리',
+  ],
+  本次启动后近一小时的错误: [
+    'Errors in the last hour since startup',
+    '起動後の直近 1 時間のエラー',
+    'Erreurs de la dernière heure depuis le démarrage',
+    '시작 후 최근 1시간 오류',
+  ],
+  已选时段: [
+    'Selected range',
+    '選択期間',
+    'Période sélectionnée',
+    '선택한 구간',
+  ],
+  实时: ['Live', 'リアルタイム', 'En direct', '실시간'],
+  自选时间: ['Custom range', '期間指定', 'Période personnalisée', '기간 지정'],
+  开始时间: ['Start time', '開始日時', 'Début', '시작 시간'],
+  结束时间: ['End time', '終了日時', 'Fin', '종료 시간'],
+  查看时段: ['Apply range', '期間を表示', 'Afficher la période', '구간 보기'],
+  '按本地时间选择，跨度为 1 秒至 30 天': [
+    'Local time, from 1 second to 30 days',
+    '現地時刻で 1 秒～30 日間を選択',
+    'Heure locale, de 1 seconde à 30 jours',
+    '현지 시간 기준 1초~30일',
+  ],
+  '悬停查看，横向拖选放大': [
+    'Hover for details or drag to zoom',
+    'カーソルで詳細表示、横にドラッグして拡大',
+    'Survolez pour les détails, faites glisser pour zoomer',
+    '마우스를 올려 상세 보기, 가로로 드래그하여 확대',
+  ],
+  上一级: ['Zoom out', '前の範囲', 'Zoom arrière', '이전 구간'],
+  返回实时: [
+    'Back to live',
+    'リアルタイムに戻る',
+    'Retour au direct',
+    '실시간으로',
+  ],
+  趋势更新失败: [
+    'Could not refresh traffic history',
+    '推移の更新に失敗しました',
+    'Échec de l’actualisation du trafic',
+    '트래픽 갱신 실패',
+  ],
+  重试: ['Retry', '再試行', 'Réessayer', '다시 시도'],
+  图中峰值: ['Chart peak', 'グラフの最大値', 'Pic du graphique', '차트 최고값'],
+  平均活动连接: [
+    'Avg. active connections',
+    '平均アクティブ接続数',
+    'Connexions actives moyennes',
+    '평균 활성 연결',
+  ],
+  此时段没有流量采样: [
+    'No traffic samples in this range',
+    'この期間のサンプルはありません',
+    'Aucun échantillon sur cette période',
+    '이 구간에 트래픽 샘플이 없습니다',
+  ],
+  按图中时段的双向流量排序: [
+    'Ranked by total traffic in the chart window',
+    '表示期間の合計通信量順',
+    'Classement par trafic total sur la période affichée',
+    '차트 구간의 양방향 트래픽 순',
+  ],
+  时段流量: ['Range total', '期間合計', 'Total sur la période', '구간 합계'],
+  时段下行: ['Downloaded', '受信量', 'Reçu', '다운로드'],
+  时段上行: ['Uploaded', '送信量', 'Envoyé', '업로드'],
+  实时速率: ['Live rates', '現在の速度', 'Débits actuels', '실시간 속도'],
+  累计流量: [
+    'Cumulative traffic',
+    '累積通信量',
+    'Trafic cumulé',
+    '누적 트래픽',
+  ],
+  '支持 1–30 天，趋势图按所选时段自动调整聚合粒度。': [
+    'Retain 1–30 days. The chart adjusts its resolution to the selected range.',
+    '1～30 日保存できます。選択期間に応じて集計間隔を調整します。',
+    'Conservez de 1 à 30 jours. Le graphique adapte sa résolution à la période choisie.',
+    '1~30일간 보관합니다. 차트 간격은 선택한 기간에 맞게 조정됩니다.',
   ],
   '该等级同时应用到 Xray 输出和 KitsuneGate 日志入库过滤。': [
     'This level applies to Xray output and KitsuneGate log storage.',
@@ -987,12 +1081,23 @@ const phrases: Record<string, LocalizedValues> = {
     'L’équilibrage utilise une sélection aléatoire pondérée.',
     '부하 분산은 가중 무작위 선택을 사용합니다.',
   ],
-  '根据真实 HTTP 检测延迟选择节点，延迟容差在“检测”页设置。': [
-    'Select the node with the lowest real HTTP probe latency. Configure the switching tolerance on the Health tab.',
-    '実際の HTTP プローブ遅延が最も低いノードを選択します。切替許容値は「ヘルス」タブで設定します。',
-    'Sélectionne le nœud ayant la latence de sonde HTTP réelle la plus faible. Réglez la tolérance dans l’onglet Santé.',
-    '실제 HTTP 검사 지연 시간이 가장 낮은 노드를 선택합니다. 전환 허용치는 상태 검사 탭에서 설정합니다.',
+  '其他节点连续两次快于当前节点且超过延迟容差时切换，两次切换至少间隔 60 秒。当前节点不可用时立即改选。': [
+    'Switch when another node beats the latency tolerance on two consecutive checks, at least 60 seconds after the last switch. Fail over immediately if the current node is unavailable.',
+    '遅延が許容差を超えて2回連続で改善した場合、前回から60秒以上経過後に切り替えます。障害時はすぐに切り替えます。',
+    'Bascule après deux mesures consécutives au-delà de la tolérance et au moins 60 secondes sur le même nœud. Le basculement est immédiat en cas de panne.',
+    '다른 노드가 두 번 연속 허용 범위보다 빠르면 마지막 전환 후 60초가 지났을 때 전환합니다. 장애 시 즉시 전환합니다.',
   ],
+  '按顺序检测，任一地址成功即通过。可添加独立的备用地址。': [
+    'Targets are tried in order until one succeeds. Add an independent fallback target if needed.',
+    '順番に検査し、1件成功すれば合格です。別の予備 URL も追加できます。',
+    'Les adresses sont testées dans l’ordre jusqu’au premier succès. Vous pouvez ajouter une adresse de secours indépendante.',
+    '순서대로 검사하며 하나라도 성공하면 통과합니다. 독립적인 예비 주소를 추가할 수 있습니다.',
+  ],
+  数据库维护: ['Database maintenance', 'データベース保守', 'Maintenance de la base', '데이터베이스 유지 관리'],
+  上次成功清理: ['Last successful cleanup', '前回のクリーンアップ成功', 'Dernier nettoyage réussi', '최근 정리 성공'],
+  最近有效备份: ['Latest verified backup', '検証済みの最新バックアップ', 'Dernière sauvegarde vérifiée', '최근 검증된 백업'],
+  连续失败次数: ['Consecutive failures', '連続失敗回数', 'Échecs consécutifs', '연속 실패 횟수'],
+  暂无记录: ['No record yet', '記録なし', 'Aucun enregistrement', '기록 없음'],
   '只使用节点页中手动选定的节点；选定节点不可用时连接会明确失败。': [
     'Use only the node selected on the Nodes tab. Connections fail explicitly when that node is unavailable.',
     '「ノード」タブで選択したノードのみを使用し、そのノードが利用できない場合は接続を明示的に失敗させます。',
@@ -1197,12 +1302,7 @@ const localeIndexes: Record<Exclude<UiLanguage, 'zh-CN'>, number> = {
   ko: 3,
 };
 
-function translateDynamic(
-  value: string,
-  language: Exclude<UiLanguage, 'zh-CN'>,
-) {
-  const index = localeIndexes[language];
-  const rules: [RegExp, LocalizedValues][] = [
+const rules: [RegExp, LocalizedValues][] = [
     [
       /^(\d+) 个监听端口已启用$/,
       [
@@ -1299,6 +1399,12 @@ function translateDynamic(
       ],
     ],
   ];
+
+function translateDynamic(
+  value: string,
+  language: Exclude<UiLanguage, 'zh-CN'>,
+) {
+  const index = localeIndexes[language];
   for (const [pattern, replacements] of rules) {
     if (pattern.test(value)) return value.replace(pattern, replacements[index]);
   }
@@ -1306,7 +1412,7 @@ function translateDynamic(
 }
 
 export function translateUiText(value: string, language: UiLanguage) {
-  if (language === 'zh-CN') return value;
+  if (language === 'zh-CN' || !/[\u4e00-\u9fff]/.test(value)) return value;
   const compact = value.replace(/\s+/g, ' ').trim();
   if (!compact) return value;
   const translated =
@@ -1326,6 +1432,7 @@ const localizedAttributes = ['placeholder', 'title', 'aria-label'];
 
 function localizeTextNode(node: Text, language: UiLanguage) {
   const current = node.nodeValue ?? '';
+  if (!originalText.has(node) && !/[\u4e00-\u9fff]/.test(current)) return;
   if (
     !originalText.has(node) ||
     (renderedText.has(node) && current !== renderedText.get(node))
@@ -1341,6 +1448,7 @@ function localizeTextNode(node: Text, language: UiLanguage) {
 }
 
 function localizeElement(element: Element, language: UiLanguage) {
+  if (!localizedAttributes.some(name => element.hasAttribute(name))) return;
   let originals = originalAttributes.get(element);
   let rendered = renderedAttributes.get(element);
   if (!originals) {
@@ -1370,6 +1478,7 @@ function localizeElement(element: Element, language: UiLanguage) {
 }
 
 function localizeTree(root: Node, language: UiLanguage) {
+  if (root instanceof Element && root.getAttribute('translate') === 'no') return;
   if (root.nodeType === Node.TEXT_NODE)
     localizeTextNode(root as Text, language);
   if (root.nodeType === Node.ELEMENT_NODE)
@@ -1392,6 +1501,9 @@ export function useDocumentLocale(language: UiLanguage, ready = true) {
     localizeTree(root, language);
     const observer = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
+        const target = mutation.target;
+        const parent = target instanceof Element ? target : target.parentElement;
+        if (parent?.closest('[translate="no"]')) continue;
         if (mutation.type === 'characterData')
           localizeTextNode(mutation.target as Text, language);
         if (mutation.type === 'attributes')

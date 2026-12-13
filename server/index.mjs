@@ -1,7 +1,12 @@
 import http from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { overviewErrors } from './monitoring.mjs';
+import { historyRequest } from './history.mjs';
 import { probeOptions } from './probes.mjs';
 
 import {
@@ -84,6 +89,66 @@ async function readBody(request) {
   }
 }
 
+// Long ranges aggregate hundreds of thousands of rows. Share the in-flight
+// query across dashboards and keep synchronous SQLite work off the API loop.
+const historyCache = new Map();
+const historyTtl = new Map([
+  ['30m', 1000],
+  ['1h', 1000],
+  ['6h', 15_000],
+  ['12h', 30_000],
+  ['24h', 60_000],
+  ['7d', 300_000],
+]);
+const pendingWindows = new Map();
+async function loadHistory(range) {
+  if (typeof range === 'object') {
+    const key = JSON.stringify(range);
+    if (pendingWindows.has(key)) return pendingWindows.get(key);
+    if (pendingWindows.size >= 3)
+      throw Object.assign(
+        new Error('Too many concurrent history queries. Try again shortly.'),
+        { statusCode: 429 },
+      );
+    const result = queryHistory(range).finally(() =>
+      pendingWindows.delete(key),
+    );
+    pendingWindows.set(key, result);
+    return result;
+  }
+  const ttl = historyTtl.get(range);
+  if (!ttl) return getTrafficTrend(range);
+  const cached = historyCache.get(range);
+  if (cached && cached.expires > Date.now()) return cached.result;
+  const entry = { expires: Infinity };
+  // Share short-range reads across tabs for at most one sampling tick.
+  const result =
+    range === '30m' || range === '1h'
+      ? Promise.resolve(getTrafficTrend(range))
+      : queryHistory(range);
+  entry.result = result
+    .then((result) => {
+      entry.expires = Date.now() + ttl;
+      return result;
+    })
+    .catch((error) => {
+      if (historyCache.get(range) === entry) historyCache.delete(range);
+      throw error;
+    });
+  historyCache.set(range, entry);
+  return entry.result;
+}
+
+async function queryHistory(range) {
+  const script = fileURLToPath(new URL('./history-query.mjs', import.meta.url));
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [script, databasePath, JSON.stringify(range)],
+    { timeout: 60000, windowsHide: true },
+  );
+  return JSON.parse(stdout);
+}
+
 const server = http.createServer(async (request, response) => {
   if (
     request.method === 'GET' &&
@@ -137,11 +202,16 @@ const server = http.createServer(async (request, response) => {
 
   try {
     if (request.method === 'GET' && url.pathname === '/api/state') {
-      const state = getState();
+      const dashboard = url.searchParams.get('view') === 'dashboard';
+      const events = !dashboard || url.searchParams.get('events') === '1';
+      const state = getState({ dashboard, events });
       const metrics = runtime.getMetrics();
+      const engine = runtime.getStatus();
+      const runtimeLogs = getRuntimeLogs({ limit: 50 });
       return sendJson(response, 200, {
         ...state,
-        engine: runtime.getStatus(),
+        engine,
+        overviewErrors: overviewErrors(runtimeLogs, engine),
         groups: state.groups.map((group) => ({
           ...group,
           nodes: group.nodes.map((n) => ({
@@ -171,14 +241,14 @@ const server = http.createServer(async (request, response) => {
           },
         })),
         settings: getSettings(),
-        runtimeLogs: getRuntimeLogs({ limit: 50 }),
+        runtimeLogs: events ? runtimeLogs : [],
       });
     }
     if (request.method === 'GET' && url.pathname === '/api/metrics/history') {
       return sendJson(
         response,
         200,
-        getTrafficTrend(url.searchParams.get('range') ?? '1h'),
+        await loadHistory(historyRequest(url.searchParams)),
       );
     }
     if (request.method === 'GET' && url.pathname === '/api/logs') {
@@ -199,6 +269,7 @@ const server = http.createServer(async (request, response) => {
         (a, b) => a.logLevel !== b.logLevel,
       );
       runtime.applySettings();
+      historyCache.clear();
       runtime.runMaintenance();
       return sendJson(response, 200, settings);
     }
@@ -301,14 +372,24 @@ const server = http.createServer(async (request, response) => {
       if (request.method === 'POST' && segments[3] === 'test') {
         return sendJson(response, 200, await runtime.testNode(nodeId));
       }
-      if (request.method === 'POST' && segments[3] === 'speedtest' && segments.length === 4) {
+      if (
+        request.method === 'POST' &&
+        segments[3] === 'speedtest' &&
+        segments.length === 4
+      ) {
         const options = await readBody(request);
         if (!options || typeof options !== 'object' || Array.isArray(options))
-          return sendJson(response, 400, { error: 'Invalid speed test options.' });
+          return sendJson(response, 400, {
+            error: 'Invalid speed test options.',
+          });
         const client = new AbortController();
         if (response.destroyed) return;
         response.once('close', () => client.abort());
-        const result = await runtime.measureSpeed(nodeId, options, client.signal);
+        const result = await runtime.measureSpeed(
+          nodeId,
+          options,
+          client.signal,
+        );
         if (!response.destroyed) sendJson(response, 200, result);
         return;
       }
@@ -317,13 +398,15 @@ const server = http.createServer(async (request, response) => {
   } catch (error) {
     if (response.destroyed) return;
     const message = error instanceof Error ? error.message : 'Unknown error';
-    const status = error?.statusCode === 409 ? 409 : /不存在|not found/i.test(message)
-      ? 404
-      : /占用|无效|请输入|必须|至少|支持|格式|限制|缺少|没有找到|无法识别|configuration rejected|invalid|require|must|at least|supported|limit|missing|recognize|already (in use|used)|EADDRINUSE|exceeds/i.test(
-            message,
-          )
-        ? 400
-        : 500;
+    const status = [400, 409, 429].includes(error?.statusCode)
+      ? error.statusCode
+      : /不存在|not found/i.test(message)
+        ? 404
+        : /占用|无效|请输入|必须|至少|支持|格式|限制|缺少|没有找到|无法识别|configuration rejected|invalid|require|must|at least|supported|limit|missing|recognize|already (in use|used)|EADDRINUSE|exceeds/i.test(
+              message,
+            )
+          ? 400
+          : 500;
     addRuntimeLog(
       'api',
       status >= 500 ? 'error' : 'warning',
