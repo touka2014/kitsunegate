@@ -181,7 +181,7 @@ export async function prepare(groups, options) {
           return;
         }
         lastDiagnostic = line;
-        log(source, line);
+        log(source, line, gen);
       });
     }
     child.on('exit', (code, signal) => onExit(gen, source, code, signal, child.pid));

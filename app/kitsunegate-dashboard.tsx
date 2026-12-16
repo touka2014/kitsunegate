@@ -2,7 +2,6 @@
 
 import {
   createContext,
-  memo,
   startTransition,
   useCallback,
   useContext,
@@ -48,6 +47,7 @@ import { TrafficPanel, formatSpeed } from './traffic-panel';
 import { api } from './api';
 import { usePolling } from './use-polling';
 import { ComponentUpdates, useUpdateChecks } from './component-updates';
+import { ActivityPanel, LogCleanup } from './activity-panel';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -501,13 +501,12 @@ export default function KitsuneGateDashboard() {
     [language],
   );
 
-  const includeEvents = view === 'events';
   const pollState = useCallback(
     async (signal: AbortSignal, manual: boolean) => {
       if (manual) setLoading(true);
       try {
         const next = await api<AppState>(
-          '/state?view=dashboard' + (includeEvents ? '&events=1' : ''),
+          '/state?view=dashboard',
           { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) },
         );
         if (signal.aborted) return;
@@ -519,7 +518,7 @@ export default function KitsuneGateDashboard() {
         if (!signal.aborted) setLoading(false);
       }
     },
-    [includeEvents],
+    [],
   );
   const loadState = usePolling(
     pollState,
@@ -1110,9 +1109,7 @@ export default function KitsuneGateDashboard() {
           )}
 
           {view === 'events' && (
-            <EventList
-              events={state?.recentEvents ?? []}
-              logs={state.runtimeLogs}
+            <ActivityPanel
               refreshId={historyRefresh}
               language={language}
               groups={state?.groups ?? []}
@@ -1120,7 +1117,10 @@ export default function KitsuneGateDashboard() {
           )}
 
           {view === 'settings' && (
-            <ComponentUpdates engine={state.engine} updates={updates} language={language} />
+            <>
+              <ComponentUpdates engine={state.engine} updates={updates} language={language} />
+              <LogCleanup language={language} />
+            </>
           )}
 
           {view === 'settings' && state && (
@@ -3069,6 +3069,12 @@ function HealthCenter({
                   {formatTime(lastCheck)}
                 </p>
               </div>
+              {group.enabled && active.length === 1 && group.mode !== 'fixed' && (
+                <p className="mt-3 flex items-center gap-1.5 text-xs text-amber-800">
+                  <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+                  仅启用一个节点，故障时没有备用线路。
+                </p>
+              )}
               <div className="mt-4 space-y-2">
                 {active.map((node) => (
                   <div
@@ -3113,231 +3119,7 @@ function HealthCenter({
   );
 }
 
-const EventList = memo(function EventList({
-  events,
-  logs,
-  groups,
-  refreshId,
-  language,
-}: {
-  refreshId: number;
-  language: UiLanguage;
-  events: RelayEvent[];
-  logs: RuntimeLog[];
-  groups: ProxyGroup[];
-}) {
-  const [level, setLevel] = useState('all');
-  const [source, setSource] = useState('all');
-  const [search, setSearch] = useState('');
-  const [filteredLogs, setFilteredLogs] = useState(logs);
-  const [loadingLogs, setLoadingLogs] = useState(false);
 
-  const [tab, setTab] = useState('logs');
-  const [failed, setFailed] = useState(false);
-  // Polling deserializes a new array every tick. Request retained logs only
-  // when its head changes, a filter changes, or the user explicitly refreshes.
-  const revision = logs[0]?.id;
-  useEffect(() => {
-    if (tab !== 'logs') return;
-    const controller = new AbortController();
-    let timer = window.setTimeout(load, 220);
-    async function load() {
-      setLoadingLogs(true);
-      try {
-        const params = new URLSearchParams({
-          level,
-          source,
-          search,
-          limit: '500',
-        });
-        const result = await api<{ logs: RuntimeLog[] }>(`/logs?${params}`, {
-          signal: AbortSignal.any([
-            controller.signal,
-            AbortSignal.timeout(15000),
-          ]),
-        });
-        if (!controller.signal.aborted) {
-          setFilteredLogs(result.logs);
-          setFailed(false);
-        }
-      } catch {
-        if (!controller.signal.aborted) {
-          setFailed(true);
-          timer = window.setTimeout(load, 5000);
-        }
-      } finally {
-        if (!controller.signal.aborted) setLoadingLogs(false);
-      }
-    }
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [level, source, search, revision, refreshId, tab]);
-
-  return (
-    <section>
-      <Tabs value={tab} onValueChange={(value) => setTab(String(value))}>
-        <TabsList>
-          <TabsTrigger value="logs">核心运行日志</TabsTrigger>
-          <TabsTrigger value="events">配置与检测事件</TabsTrigger>
-        </TabsList>
-        <TabsContent
-          value="logs"
-          className="mt-2 overflow-hidden rounded-xl border bg-[#111c31] text-slate-200"
-        >
-          <div className="border-b border-white/10 p-5 text-white">
-            <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
-              <div>
-                <h2 className="font-semibold">实时运行日志</h2>
-                <p className="text-xs text-slate-400">
-                  按进程来源、等级和关键字检索已保留的日志
-                </p>
-              </div>
-              <Badge className="w-fit bg-emerald-500/15 text-emerald-300">
-                {loadingLogs ? '查询中…' : `${filteredLogs.length} 条结果`}
-              </Badge>
-            </div>
-            <div className="mt-4 grid gap-2 sm:grid-cols-[160px_160px_1fr]">
-              <SelectField
-                label="全部来源"
-                value={source}
-                onChange={setSource}
-                tone="dark"
-              >
-                <option value="all">全部来源</option>
-                <option value="xray">代理核心 · Xray</option>
-                <option value="sing-box">sing-box (legacy)</option>
-                <option value="haproxy">HAProxy</option>
-                <option value="api">管理 API</option>
-                <option value="engine">运行管理器</option>
-                <option value="balancer">内置均衡器</option>
-              </SelectField>
-              <SelectField
-                label="全部等级"
-                value={level}
-                onChange={setLevel}
-                tone="dark"
-              >
-                <option value="all">全部等级</option>
-                <option value="debug">DEBUG</option>
-                <option value="info">INFO</option>
-                <option value="warning">WARNING</option>
-                <option value="error">ERROR</option>
-              </SelectField>
-              <div className="relative">
-                <Search className="absolute top-2.5 left-3 size-4 text-slate-500" />
-                <Input
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="搜索错误、节点名、端口或消息内容"
-                  className="border-white/10 bg-white/5 pl-9 text-slate-100 placeholder:text-slate-500"
-                />
-              </div>
-            </div>
-          </div>
-          {failed && (
-            <p role="alert" className="px-5 py-2 text-sm text-amber-300">
-              日志更新失败，正在重试
-            </p>
-          )}
-          <div className="divide-y divide-white/10">
-            <PagedRows
-              rows={filteredLogs}
-              size={50}
-              key={JSON.stringify([source, level, search])}
-            >
-              {(log) => (
-                <div
-                  key={log.id}
-                  className="grid gap-2 px-5 py-3 font-mono text-xs sm:grid-cols-[70px_90px_1fr_135px]"
-                >
-                  <span
-                    className={cn(
-                      'font-semibold uppercase',
-                      log.level === 'error'
-                        ? 'text-rose-400'
-                        : log.level === 'warning'
-                          ? 'text-amber-300'
-                          : log.level === 'debug'
-                            ? 'text-violet-300'
-                            : 'text-emerald-400',
-                    )}
-                  >
-                    {log.level}
-                  </span>
-                  <span className="text-blue-300">{log.source}</span>
-                  <span translate="no" className="break-all text-slate-200">
-                    {log.message}
-                  </span>
-                  <span className="text-right text-slate-400">
-                    {formatTime(log.createdAt, language)}
-                  </span>
-                </div>
-              )}
-            </PagedRows>
-            {!filteredLogs.length && !loadingLogs && (
-              <Empty
-                icon={Activity}
-                title="没有匹配日志"
-                detail="调整来源、等级或搜索关键字后重试。"
-              />
-            )}
-          </div>
-        </TabsContent>
-        <TabsContent
-          value="events"
-          className="mt-4 overflow-hidden rounded-2xl border bg-white shadow-sm"
-        >
-          <div className="border-b px-5 py-4">
-            <h2 className="font-semibold">配置与检测事件</h2>
-            <p className="text-xs text-muted-foreground">
-              用户操作、真实探测结果和状态变化
-            </p>
-          </div>
-          <div className="divide-y">
-            {events.map((event) => {
-              const group = groups.find((item) => item.id === event.groupId);
-              return (
-                <div key={event.id} className="flex gap-3 px-5 py-4">
-                  <div
-                    className={cn(
-                      'mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full',
-                      event.severity === 'error'
-                        ? 'bg-rose-50 text-rose-600'
-                        : event.severity === 'success'
-                          ? 'bg-emerald-50 text-emerald-600'
-                          : 'bg-blue-50 text-blue-600',
-                    )}
-                  >
-                    {event.severity === 'error' ? (
-                      <AlertTriangle className="size-4" />
-                    ) : (
-                      <Activity className="size-4" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <p translate="no" className="break-all text-sm">
-                      {event.message}
-                    </p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {group ? (
-                        <span translate="no">{group.name}</span>
-                      ) : (
-                        '系统'
-                      )}{' '}
-                      · {formatTime(event.createdAt, language)}
-                    </p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </TabsContent>
-      </Tabs>
-    </section>
-  );
-});
 
 function MaintenanceStatus({
   tasks,

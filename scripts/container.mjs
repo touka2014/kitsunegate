@@ -1,5 +1,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const adminUser =
   process.env.KITSUNEGATE_ADMIN_USER ||
@@ -39,10 +41,6 @@ const children = {
     stdio: 'inherit',
     env: { ...process.env, HOST: '127.0.0.1', PORT: '3000' },
   }),
-  nginx: spawn('nginx', ['-g', 'daemon off;'], {
-    stdio: 'inherit',
-    env: process.env,
-  }),
 };
 
 let stopping = false;
@@ -54,7 +52,7 @@ function stop(code = 0) {
   setTimeout(() => process.exit(code), 8000).unref();
 }
 
-for (const [name, child] of Object.entries(children)) {
+function supervise(name, child) {
   const version = name === 'nginx' ? nginxVersion : process.version;
   child.on('error', (error) => {
     console.error(`Failed to start ${name}`, error);
@@ -72,3 +70,42 @@ for (const [name, child] of Object.entries(children)) {
 
 process.on('SIGINT', () => stop());
 process.on('SIGTERM', () => stop());
+
+for (const [name, child] of Object.entries(children)) supervise(name, child);
+
+function listening(options) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(options);
+    const finish = (ok) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(500, () => finish(false));
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+// The deployment may mount a site-specific nginx.conf. Gate both upstreams
+// here so even those installations cannot forward to a missing socket.
+const deadline = Date.now() + 90_000;
+while (!stopping) {
+  const ready = await Promise.all([
+    listening({ path: process.env.KITSUNEGATE_API_SOCKET }),
+    listening({ host: '127.0.0.1', port: 3000 }),
+  ]);
+  if (stopping) break;
+  if (ready.every(Boolean)) {
+    children.nginx = spawn('nginx', ['-g', 'daemon off;'], {
+      stdio: 'inherit',
+    });
+    supervise('nginx', children.nginx);
+    break;
+  }
+  if (Date.now() > deadline) {
+    console.error('Management upstreams did not start in time.');
+    stop(1);
+    break;
+  }
+  await delay(100);
+}

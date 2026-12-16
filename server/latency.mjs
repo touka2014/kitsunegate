@@ -12,6 +12,10 @@ export function latencyChoice(group, previous, now = Date.now()) {
   );
   if (!best) return null;
   const current = available.find((node) => node.id === previous?.id);
+  // A single timeout clears the latest latency before the fall threshold.
+  // It is neither a fresh win for a challenger nor a confirmed failure.
+  if (current?.health_status === 'healthy' && current.latency_ms == null)
+    return { id: current.id, since: previous.since };
   if (!current || (current.latency_ms == null && best.latency_ms != null))
     return { id: best.id, since: now };
   if (

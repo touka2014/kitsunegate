@@ -145,6 +145,12 @@ db.exec(`
   PRAGMA optimize;
 `);
 
+const eventColumns = db.prepare('PRAGMA table_info(events)').all();
+if (!eventColumns.some((column) => column.name === 'first_at'))
+  db.exec('ALTER TABLE events ADD COLUMN first_at TEXT');
+if (!eventColumns.some((column) => column.name === 'occurrences'))
+  db.exec('ALTER TABLE events ADD COLUMN occurrences INTEGER NOT NULL DEFAULT 1');
+
 const nodeColumns = db.prepare('PRAGMA table_info(proxy_nodes)').all();
 if (!nodeColumns.some((column) => column.name === 'source_type')) {
   db.exec(
@@ -212,17 +218,17 @@ function nextAdapterPort() {
   throw new Error('Node adapter port limit reached.');
 }
 
-function addEvent({
+export function addEvent({
   groupId = null,
   nodeId = null,
   severity = 'info',
   type,
   message,
 }) {
-  db.prepare(`
+  return db.prepare(`
     INSERT INTO events (group_id, node_id, severity, event_type, message, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(groupId, nodeId, severity, type, message, now());
+  `).run(groupId, nodeId, severity, type, message, now()).lastInsertRowid;
 }
 
 function insertGroup(group) {
@@ -860,6 +866,8 @@ export function deleteGroup(id) {
     .prepare('SELECT name FROM proxy_groups WHERE id = ?')
     .get(id);
   if (!group) throw new Error('Proxy group not found.');
+  for (const row of db.prepare('SELECT id FROM proxy_nodes WHERE group_id=?').all(id))
+    probeSummaries.delete(row.id);
   db.prepare('DELETE FROM proxy_groups WHERE id = ?').run(id);
   return { id, name: group.name };
 }
@@ -1000,6 +1008,7 @@ export function deleteNode(id) {
   db.prepare(
     'UPDATE proxy_groups SET selected_node_id=NULL WHERE selected_node_id=?',
   ).run(id);
+  probeSummaries.delete(id);
   db.prepare('DELETE FROM proxy_nodes WHERE id = ?').run(id);
   addEvent({
     groupId: node.group_id,
@@ -1010,7 +1019,9 @@ export function deleteNode(id) {
   return { id, groupId: node.group_id, name: node.name };
 }
 
-export function recordNodeHealth(id, result) {
+const probeSummaries = new Map();
+
+export function recordNodeHealth(id, result, scheduled = false) {
   const node = db
     .prepare(`
     SELECT n.*, g.fall_threshold, g.rise_threshold
@@ -1049,15 +1060,48 @@ export function recordNodeHealth(id, result) {
     timestamp,
     node.id,
   );
-  addEvent({
-    groupId: node.group_id,
-    nodeId: id,
-    severity: result.ok ? 'success' : 'error',
-    type: 'node.checked',
-    message: result.ok
-      ? `Live check passed for node “${node.name}”${result.attempts?.length > 1 ? ' via fallback target ' + result.attempts.length : ''}: HTTP ${result.statusCode}, ${Math.round(result.latencyMs)} ms.`
-      : `Live check failed for node “${node.name}”: ${result.error}`,
-  });
+  const recovered =
+    result.ok &&
+    status === 'healthy' &&
+    (node.consecutive_failure > 0 || node.health_status === 'unhealthy');
+  const message = result.ok
+    ? `Live check passed for node “${node.name}”${result.attempts?.length > 1 ? ' via fallback target ' + result.attempts.length : ''}: HTTP ${result.statusCode}, ${Math.round(result.latencyMs)} ms.`
+    : `Live check failed for node “${node.name}”: ${result.error}`;
+  // Keep manual, failed, fallback and recovery checks as individual events.
+  const summarize =
+    scheduled &&
+    result.ok &&
+    status === 'healthy' &&
+    node.health_status === 'healthy' &&
+    !recovered &&
+    !(result.attempts?.length > 1);
+  const hour = timestamp.slice(0, 13);
+  const previous = probeSummaries.get(id);
+  if (!summarize) probeSummaries.delete(id);
+  const updated =
+    summarize &&
+    previous?.hour === hour &&
+    db
+      .prepare(`
+    UPDATE events SET first_at=coalesce(first_at,created_at),created_at=?,
+      occurrences=occurrences+1,message=?
+    WHERE id=? AND node_id=? AND event_type='node.summary'
+  `)
+      .run(timestamp, message, previous.row, id).changes;
+  if (!updated) {
+    const row = addEvent({
+      groupId: node.group_id,
+      nodeId: id,
+      severity: result.ok ? 'success' : 'error',
+      type: summarize
+        ? 'node.summary'
+        : recovered
+          ? 'node.recovered'
+          : 'node.checked',
+      message,
+    });
+    if (summarize) probeSummaries.set(id, { hour, row });
+  }
   return { ...getNode(id), probe: result, successCount, failureCount };
 }
 

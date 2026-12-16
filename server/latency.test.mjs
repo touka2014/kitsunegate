@@ -41,6 +41,18 @@ test('latency selection requires fresh consecutive wins and dwell, with immediat
   assert.equal(latencyChoice(g, choice), null);
 });
 
+test('an isolated timeout does not bypass the fall threshold or dwell time', () => {
+  const g = group();
+  const [active, alternate] = g.nodes;
+  active.health_status = 'healthy';
+  active.latency_ms = null;
+  const previous = { id: active.id, since: 100, challenger: alternate.id, wins: 1 };
+  const waiting = latencyChoice(g, previous, 101);
+  assert.deepEqual(waiting, { id: active.id, since: 100 });
+  active.health_status = 'unhealthy';
+  assert.equal(latencyChoice(g, waiting, 102).id, alternate.id);
+});
+
 test('latency listeners initially serve only the chosen node, independent of fixed mode', () => {
   const config = renderHAProxyConfig([group()]);
   assert.match(config, /server slow .* disabled/);

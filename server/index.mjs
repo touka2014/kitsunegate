@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { overviewErrors } from './monitoring.mjs';
+import { activityCleanup, queryActivity } from './activity.mjs';
 import { historyRequest } from './history.mjs';
 import { createUpdateChecker } from './component-updates.mjs';
 import { probeOptions } from './probes.mjs';
@@ -16,6 +17,7 @@ import {
   createNode,
   deleteGroup,
   deleteNode,
+  db,
   databasePath,
   getNodeConfig,
   getRuntimeLogs,
@@ -38,6 +40,9 @@ const allowedOrigin =
   'http://localhost:3000';
 
 const apiSocket = process.env.KITSUNEGATE_API_SOCKET;
+const serviceStartedAt = new Date().toISOString();
+const cleanup = activityCleanup(db, serviceStartedAt);
+let initializing = true;
 let localAuthorization;
 if (!apiSocket) {
   const passwordFile = path.join(path.dirname(databasePath), '.admin-password');
@@ -160,7 +165,7 @@ const server = http.createServer(async (request, response) => {
     const { status, maintenance } = runtime.getStatus();
     const degraded = Object.values(maintenance).some((task) => task.error);
     const ready =
-      status === 'running' && !(request.url.includes('?') && degraded);
+      !initializing && status === 'running' && !(request.url.includes('?') && degraded);
     return sendJson(response, ready ? 200 : 503, {
       ready,
       maintenance: degraded ? 'degraded' : 'ok',
@@ -195,6 +200,10 @@ const server = http.createServer(async (request, response) => {
     return sendJson(response, 415, {
       error: 'Use application/json for management writes.',
     });
+  if (initializing) {
+    response.setHeader('Retry-After', '2');
+    return sendJson(response, 503, { error: 'Proxy engine is starting.' });
+  }
   let url;
   try {
     url = new URL(request.url ?? '/', 'http://127.0.0.1');
@@ -272,6 +281,26 @@ const server = http.createServer(async (request, response) => {
         200,
         await loadHistory(historyRequest(url.searchParams)),
       );
+    }
+    if (request.method === 'POST' && url.pathname === '/api/activity/query') {
+      const result = await queryActivity(
+        databasePath,
+        await readBody(request),
+        serviceStartedAt,
+      );
+      return sendJson(response, 200, result);
+    }
+    if (
+      request.method === 'POST' &&
+      url.pathname === '/api/activity/cleanup/preview'
+    ) {
+      return sendJson(response, 200, cleanup.preview(await readBody(request)));
+    }
+    if (
+      request.method === 'POST' &&
+      url.pathname === '/api/activity/cleanup/confirm'
+    ) {
+      return sendJson(response, 200, cleanup.confirm(await readBody(request)));
     }
     if (request.method === 'GET' && url.pathname === '/api/logs') {
       return sendJson(response, 200, {
@@ -438,8 +467,6 @@ const server = http.createServer(async (request, response) => {
   }
 });
 
-await runtime.start();
-
 if (apiSocket) {
   // The directory is private to this container, shared only with nginx.
   fs.rmSync(apiSocket, { force: true });
@@ -459,6 +486,9 @@ if (apiSocket) {
   server.listen(port, '127.0.0.1', () =>
     console.log('KitsuneGate API on loopback port ' + port),
   );
+
+await runtime.start();
+initializing = false;
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(
