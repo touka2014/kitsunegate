@@ -85,6 +85,7 @@ jobs:
             v0.1.1) title="$GITHUB_REF_NAME — Unbroken Thread" ;;
             v0.2.0) title="$GITHUB_REF_NAME — Second Tail" ;;
             v0.3.0) title="$GITHUB_REF_NAME — Third Tail" ;;
+            v0.3.1) title="$GITHUB_REF_NAME — Clear Signals" ;;
             *) title="$GITHUB_REF_NAME" ;;
           esac
           echo "title=$title" >> "$GITHUB_OUTPUT"
