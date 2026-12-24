@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
+import { copySnapshot } from './sqlite-snapshot.mjs';
+import { readEncryptionKey, verifyNodeSecrets } from './crypto.mjs';
 
 const sourcePath = process.argv[2];
 const directory = path.dirname(sourcePath);
@@ -11,7 +13,7 @@ const localKey = !(
   process.env.KITSUNEGATE_SECRET ?? process.env.RELAYDECK_SECRET
 );
 
-function check(db) {
+function check(db, keyDirectory) {
   const result = db.prepare('PRAGMA integrity_check(1)').get();
   if (result.integrity_check !== 'ok') throw new Error(result.integrity_check);
   const violation = db.prepare('PRAGMA foreign_key_check').get();
@@ -19,6 +21,7 @@ function check(db) {
     throw new Error(
       `Invalid foreign key in ${violation.table}, row ${violation.rowid}`,
     );
+  verifyNodeSecrets(db, readEncryptionKey(keyDirectory));
 }
 
 async function snapshot() {
@@ -28,16 +31,15 @@ async function snapshot() {
     const file = path.join(temp, 'kitsunegate.db');
     const source = new DatabaseSync(sourcePath, { readOnly: true });
     try {
-      source.exec('BEGIN');
-      source.prepare('SELECT count(*) FROM sqlite_schema').get();
       if (fs.existsSync(destination)) {
-        check(source);
+        source.exec('BEGIN');
+        check(source, directory);
         const saved = new DatabaseSync(
           path.join(destination, 'kitsunegate.db'),
           { readOnly: true },
         );
         try {
-          check(saved);
+          check(saved, destination);
         } finally {
           saved.close();
         }
@@ -50,22 +52,22 @@ async function snapshot() {
           throw new Error('Backup encryption key mismatch');
         return;
       }
-      await backup(source, file);
+      await copySnapshot(source, file);
     } finally {
       source.close();
     }
     fs.chmodSync(file, 0o600);
-    const copy = new DatabaseSync(file);
-    try {
-      copy.exec('PRAGMA journal_mode = DELETE');
-      check(copy);
-    } finally {
-      copy.close();
-    }
     if (localKey) {
       const key = path.join(temp, '.secret');
       fs.copyFileSync(path.join(directory, '.secret'), key);
       fs.chmodSync(key, 0o600);
+    }
+    const copy = new DatabaseSync(file);
+    try {
+      copy.exec('PRAGMA journal_mode = DELETE');
+      check(copy, temp);
+    } finally {
+      copy.close();
     }
     fs.writeFileSync(path.join(temp, '.kitsunegate-backup'), day, {
       mode: 0o600,

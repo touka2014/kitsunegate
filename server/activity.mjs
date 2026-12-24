@@ -135,13 +135,14 @@ export function readActivity(db, input, boot, now = Date.now()) {
 
 // A keyword search across retained messages can scan hundreds of thousands of
 // rows. Never run it on the thread supervising the proxy processes.
-let readers = 0;
+const pendingReads = new Map();
 export async function queryActivity(path, input, boot) {
-  if (readers >= 4)
+  const key = JSON.stringify([path, boot, input]);
+  if (pendingReads.has(key)) return pendingReads.get(key);
+  if (pendingReads.size >= 4)
     throw Object.assign(new Error('Activity query busy.'), { statusCode: 429 });
-  readers++;
   try {
-    return await new Promise((resolve, reject) => {
+    const task = new Promise((resolve, reject) => {
       const worker = new Worker(new URL('./activity.mjs', import.meta.url), {
         workerData: { activity: true, path, input, boot },
       });
@@ -161,8 +162,10 @@ export async function queryActivity(path, input, boot) {
         reject(new Error('Activity reader stopped.'));
       });
     });
+    pendingReads.set(key, task);
+    return await task;
   } finally {
-    readers--;
+    pendingReads.delete(key);
   }
 }
 

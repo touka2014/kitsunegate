@@ -21,13 +21,14 @@ import {
   databasePath,
   addEvent,
   addRuntimeLog,
-  addTrafficSample,
+  addTrafficSamples,
   cleanupMonitoringData,
   getLatestTrafficTotals,
   getSettings,
   getNode,
   getRawStateForEngine,
   getRoutingGroups,
+  pruneProbeSummaries,
   recordNodeHealth,
   needsXrayMigration,
   finishXrayMigration,
@@ -115,6 +116,7 @@ class RelayRuntime {
     this.healthTimer = null;
     this.sampleTimer = null;
     this.cleanupTimer = null;
+    this.cleanupContinuation = null;
     this.maintenance = {
       cleanup: { lastSuccess: null, failures: 0, error: null },
       backup: { lastSuccess: null, failures: 0, error: null },
@@ -150,7 +152,13 @@ class RelayRuntime {
       addRuntimeLog(source, level, clean);
     } catch (error) {
       // Keep a failed log write from terminating the proxy supervisor.
-      console.error('Runtime log write failed:', error.message);
+      if (!this.lastLogFailure || Date.now() - this.lastLogFailure >= 30000) {
+        this.lastLogFailure = Date.now();
+        console.error(
+          'Runtime log write failed:',
+          error.code ?? 'storage unavailable',
+        );
+      }
     }
   }
 
@@ -208,13 +216,26 @@ class RelayRuntime {
   }
 
   runMaintenance() {
+    this.runCleanup();
+    if (this.backupTask || Date.now() < this.nextBackupCheck) return;
+    this.startBackup();
+  }
+
+  runCleanup() {
+    if (this.cleanupContinuation || this.stopping) return;
     try {
-      cleanupMonitoringData();
-      this.reportMaintenance('cleanup', null);
+      if (cleanupMonitoringData()) {
+        this.cleanupContinuation = setImmediate(() => {
+          this.cleanupContinuation = null;
+          this.runCleanup();
+        });
+      } else this.reportMaintenance('cleanup', null);
     } catch (error) {
       this.reportMaintenance('cleanup', error.message);
     }
-    if (this.backupTask || Date.now() < this.nextBackupCheck) return;
+  }
+
+  startBackup() {
     const script = fileURLToPath(new URL('./backup.mjs', import.meta.url));
     this.backupTask = promisify(execFile)(process.execPath, [script, databasePath], {
       timeout: 15 * 60_000,
@@ -255,6 +276,7 @@ class RelayRuntime {
     clearInterval(this.healthTimer);
     clearInterval(this.sampleTimer);
     clearInterval(this.cleanupTimer);
+    clearImmediate(this.cleanupContinuation);
     await this.backupTask;
     await this.queue;
     for (const entry of this.servers.values()) entry.server.close();
@@ -371,8 +393,9 @@ class RelayRuntime {
     db.exec('SAVEPOINT candidate');
     try {
       candidateResult = mutate?.();
-      groups = getRawStateForEngine();
       settings = getSettings();
+      if (requiresReload(previousSettings, settings))
+        groups = getRawStateForEngine();
     } finally {
       db.exec('ROLLBACK TO candidate; RELEASE candidate');
     }
@@ -387,7 +410,7 @@ class RelayRuntime {
         throw error;
       }
     };
-    if (!requiresReload(previousSettings, settings)) return commit();
+    if (!groups) return commit();
     const previous = this.generation;
     const balancer =
       process.env.KITSUNEGATE_BALANCER ?? process.env.RELAYDECK_BALANCER;
@@ -433,6 +456,7 @@ class RelayRuntime {
     });
     const listeners = new Map();
     const added = [];
+    const changedRoutes = [];
     let result;
     try {
       if (!haproxyBinary)
@@ -450,6 +474,27 @@ class RelayRuntime {
         throw new Error(
           'Configuration rejected: candidate core exited before activation.',
         );
+      // The old generation can finish probes during asynchronous validation.
+      // Reconcile changed health without waiting for the next network probe.
+      if (previous && haproxyBinary) {
+        const latest = new Map(
+          getRoutingGroups().flatMap((group) =>
+            group.nodes.map((node) => [node.id, node.health_status]),
+          ),
+        );
+        for (const group of groups) {
+          if (
+            group.enabled &&
+            group.nodes.some(
+              (node) =>
+                node.enabled &&
+                latest.has(node.id) &&
+                latest.get(node.id) !== node.health_status,
+            )
+          )
+            changedRoutes.push(group.id);
+        }
+      }
       result = commit();
     } catch (error) {
       for (const entry of added) entry.server.close();
@@ -469,6 +514,10 @@ class RelayRuntime {
     this.recoveryTimer = null;
     this.generation = gen;
     this.selectedByGroup = choices;
+    pruneProbeSummaries(groups);
+    const activeIds = new Set(gen.frontends);
+    for (const id of this.lastProbeAt.keys())
+      if (!activeIds.has(id)) this.lastProbeAt.delete(id);
     this.routeUpdates.clear();
     this.groupTests.clear();
     this.nodeTests.clear();
@@ -490,6 +539,8 @@ class RelayRuntime {
     this.status = 'running';
     this.lastError = null;
     this.startedAt = new Date().toISOString();
+    if (changedRoutes.length)
+      await Promise.all(changedRoutes.map((id) => this.syncRoutes(id)));
     if (previous) await this.retire(previous);
     this.writeLog('engine', 'info', reason + ' applied.');
     void this.testAll().catch((error) =>
@@ -501,7 +552,7 @@ class RelayRuntime {
   createGroupServer(initialGroup) {
     const entry = { group: initialGroup };
 
-    const server = net.createServer((client) => {
+    const server = net.createServer({ allowHalfOpen: true }, (client) => {
       const group = entry.group,
         generation = this.generation,
         metrics = this.metrics.get(group.id);
@@ -537,10 +588,9 @@ class RelayRuntime {
         generation.clients--;
         if (generation.retired && !generation.clients) generation.finish();
         metrics.activeConnections = Math.max(0, metrics.activeConnections - 1);
-        metrics.nodeConnections.set(
-          node.id,
-          Math.max(0, (metrics.nodeConnections.get(node.id) ?? 1) - 1),
-        );
+        const remaining = (metrics.nodeConnections.get(node.id) ?? 1) - 1;
+        if (remaining > 0) metrics.nodeConnections.set(node.id, remaining);
+        else metrics.nodeConnections.delete(node.id);
       };
       client.on('data', (chunk) => {
         metrics.bytesIn += chunk.length;
@@ -555,11 +605,13 @@ class RelayRuntime {
           `${group.name} → ${node.name} connection failed: ${error.message}`,
         );
         client.destroy();
+      });
+      client.on('error', () => upstream.destroy());
+      client.on('close', () => upstream.destroy());
+      upstream.on('close', () => {
+        if (!upstream.readableEnded) client.destroy();
         finish();
       });
-      client.on('error', finish);
-      client.on('close', finish);
-      upstream.on('close', finish);
       client.pipe(upstream);
       upstream.pipe(client);
     });
@@ -664,7 +716,15 @@ class RelayRuntime {
             : null;
         let committed = false;
         try {
-          await Promise.all(allowed.map((node) => setEnabled(node, true)));
+          // Only a healthy old route may stay in service while a replacement
+          // starts. HAProxy's adapter check cannot detect an upstream failure.
+          const failed = nodes.filter(
+            (node) => node.health_status === 'unhealthy',
+          );
+          await Promise.all([
+            ...allowed.map((node) => setEnabled(node, true)),
+            ...failed.map((node) => setEnabled(node, false)),
+          ]);
           if (latencyMode && choice && nodes.length > 1) {
             const stats = await this.haproxyCommand(
               'show stat',
@@ -687,7 +747,10 @@ class RelayRuntime {
           change?.disabling();
           await Promise.all(
             nodes
-              .filter((node) => !allowed.includes(node))
+              .filter(
+                (node) =>
+                  node.health_status !== 'unhealthy' && !allowed.includes(node),
+              )
               .map((node) => setEnabled(node, false)),
           );
           if (latencyMode && generation === this.generation)
@@ -932,15 +995,20 @@ class RelayRuntime {
   }
 
   async performGroupTest(id, draft, scheduled = false) {
+    const generation = this.generation;
     const group = this.groups(id)[0];
     if (!group) throw new Error('Proxy group not found.');
     const started = Date.now();
-    const results = await Promise.all(
+    const settled = await Promise.allSettled(
       group.nodes
         .filter((node) => node.enabled)
         .map((node) => this.testNode(node.id, false, draft, group, scheduled)),
     );
-    if (!draft) await this.syncRoutes(id);
+    if (!draft && generation === this.generation) await this.syncRoutes(id);
+    const results = settled.map((result) => {
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    });
     return {
       groupId: id,
       groupName: group.name,
@@ -985,18 +1053,25 @@ class RelayRuntime {
         return;
       }
       const timestamp = Date.now();
+      const samples = [];
       for (const [groupId, metrics] of this.metrics) {
         const intervalMs = Math.max(100, timestamp - metrics.previousAt);
         const seconds = intervalMs / 1000;
-        metrics.speedIn =
+        const speedIn =
           Math.max(0, metrics.bytesIn - metrics.previousBytesIn) / seconds;
-        metrics.speedOut =
+        const speedOut =
           Math.max(0, metrics.bytesOut - metrics.previousBytesOut) / seconds;
+        samples.push({ groupId, metrics, intervalMs, speedIn, speedOut });
+      }
+      if (!this.sampleGap)
+        addTrafficSamples(samples, new Date(timestamp).toISOString());
+      for (const { metrics, speedIn, speedOut, intervalMs } of samples) {
+        metrics.speedIn = speedIn;
+        metrics.speedOut = speedOut;
         metrics.previousBytesIn = metrics.bytesIn;
         metrics.previousBytesOut = metrics.bytesOut;
         metrics.previousAt = timestamp;
         metrics.intervalMs = intervalMs;
-        if (!this.sampleGap) addTrafficSample(groupId, metrics);
       }
       this.sampleGap = false;
     } finally {

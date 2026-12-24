@@ -7,23 +7,72 @@ const dataDirectory = path.resolve(
 );
 const keyPath = path.join(dataDirectory, '.secret');
 
-function loadKey() {
-  fs.mkdirSync(dataDirectory, { recursive: true });
+let key;
+
+export function readEncryptionKey(directory) {
   const configuredSecret =
     process.env.KITSUNEGATE_SECRET ?? process.env.RELAYDECK_SECRET;
   if (configuredSecret) {
     return crypto.createHash('sha256').update(configuredSecret).digest();
   }
-  if (!fs.existsSync(keyPath)) {
+  return Buffer.from(
+    fs.readFileSync(path.join(directory, '.secret'), 'utf8').trim(),
+    'base64',
+  );
+}
+
+// Authenticate all records, including disabled nodes and pre-Xray links.
+// A backup must never create or replace a key.
+export function verifyNodeSecrets(db, encryptionKey) {
+  const columns = db.prepare('PRAGMA table_info(proxy_nodes)').all();
+  if (!columns.length) return;
+  if (encryptionKey.length !== 32)
+    throw new Error('Invalid node encryption key.');
+  const config = columns.some((c) => c.name === 'encrypted_config')
+    ? 'encrypted_config'
+    : 'NULL';
+  const rows = db.prepare(
+    'SELECT encrypted_uri, ' + config + ' AS payload FROM proxy_nodes',
+  );
+  for (const row of rows.iterate()) {
+    try {
+      if (!row.encrypted_uri && !row.payload) throw new Error();
+      if (row.encrypted_uri) decryptSecret(row.encrypted_uri, encryptionKey);
+      if (row.payload) {
+        const value = JSON.parse(decryptSecret(row.payload, encryptionKey));
+        if (!value || typeof value !== 'object' || Array.isArray(value))
+          throw new Error();
+      }
+    } catch {
+      throw new Error(
+        'Cannot verify node data. Check the database and encryption key.',
+      );
+    }
+  }
+}
+
+export function initializeEncryption(db) {
+  const configured =
+    process.env.KITSUNEGATE_SECRET ?? process.env.RELAYDECK_SECRET;
+  if (!configured && !fs.existsSync(keyPath)) {
+    if (
+      db.prepare('PRAGMA table_info(proxy_nodes)').get() &&
+      db.prepare('SELECT 1 FROM proxy_nodes LIMIT 1').get()
+    )
+      throw new Error(
+        'Missing encryption key for existing nodes. Restore the matching key.',
+      );
     fs.writeFileSync(keyPath, crypto.randomBytes(32).toString('base64'), {
       encoding: 'utf8',
+      flag: 'wx',
       mode: 0o600,
     });
   }
-  return Buffer.from(fs.readFileSync(keyPath, 'utf8').trim(), 'base64');
+  const loaded = readEncryptionKey(dataDirectory);
+  if (loaded.length !== 32) throw new Error('Invalid node encryption key.');
+  verifyNodeSecrets(db, loaded);
+  key = loaded;
 }
-
-const key = loadKey();
 
 export function encryptSecret(value) {
   if (!value) return '';
@@ -42,7 +91,7 @@ export function encryptSecret(value) {
   ].join('.');
 }
 
-export function decryptSecret(value) {
+export function decryptSecret(value, encryptionKey = key) {
   if (!value) return '';
   const [version, ivText, tagText, encryptedText] = value.split('.');
   if (version !== 'v1' || !ivText || !tagText || !encryptedText) {
@@ -52,7 +101,7 @@ export function decryptSecret(value) {
   }
   const decipher = crypto.createDecipheriv(
     'aes-256-gcm',
-    key,
+    encryptionKey,
     Buffer.from(ivText, 'base64url'),
   );
   decipher.setAuthTag(Buffer.from(tagText, 'base64url'));

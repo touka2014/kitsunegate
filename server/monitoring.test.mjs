@@ -5,6 +5,7 @@ import {
   advanceMonotonicCounter,
   levelAllows,
   normalizeSettings,
+  validateSettingsUpdate,
   parseHAProxyActiveSessionBytes,
   rangeDefinition,
 } from './monitoring.mjs';
@@ -26,6 +27,24 @@ test('monitoring settings support one-second samples and clamp unsafe ranges', (
       uiLanguage: 'ja',
     },
   );
+});
+
+test('settings writes reject unsafe coercions without changing legacy reads', () => {
+  for (const field of [
+    'metricsRetentionDays',
+    'logRetentionDays',
+    'metricsSampleIntervalSeconds',
+  ]) {
+    for (const bad of [null, '', ' ', false, [], [1], {}, 1.5, 0, 91]) {
+      assert.throws(() => validateSettingsUpdate({ [field]: bad }), {
+        statusCode: 400,
+      });
+    }
+  }
+  for (const bad of [null, [], 'x', { logLevel: 'bad' }, { uiLanguage: 1 }])
+    assert.throws(() => validateSettingsUpdate(bad), { statusCode: 400 });
+  validateSettingsUpdate({ metricsRetentionDays: '30', logRetentionDays: 90 });
+  validateSettingsUpdate({});
 });
 
 test('traffic ranges use finer buckets for shorter windows', () => {

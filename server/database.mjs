@@ -5,7 +5,12 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { queryTrafficTrend } from './history.mjs';
 import { probeOptions } from './probes.mjs';
-import { decryptSecret, encryptSecret, maskProxyUri } from './crypto.mjs';
+import {
+  decryptSecret,
+  encryptSecret,
+  initializeEncryption,
+  maskProxyUri,
+} from './crypto.mjs';
 import {
   parseShareLink,
   savedManualConfig,
@@ -15,8 +20,10 @@ import {
 import {
   levelAllows,
   normalizeSettings,
+  overviewErrors,
   pruneMonitoringHistory,
   readMonitoringSettings,
+  validateSettingsUpdate,
 } from './monitoring.mjs';
 
 const dataDirectory = path.resolve(
@@ -26,6 +33,14 @@ fs.mkdirSync(dataDirectory, { recursive: true });
 
 const databasePath = path.join(dataDirectory, 'kitsunegate.db');
 const legacyDatabasePath = path.join(dataDirectory, 'relaydeck.db');
+if (
+  fs.existsSync(databasePath) &&
+  !fs.existsSync(legacyDatabasePath) &&
+  fs.statSync(legacyDatabasePath + '-wal', { throwIfNoEntry: false })?.size
+)
+  throw new Error(
+    'Unpaired legacy WAL. Preserve both database files and recover the matching snapshot before starting.',
+  );
 if (!fs.existsSync(databasePath) && fs.existsSync(legacyDatabasePath)) {
   for (const suffix of ['', '-wal', '-shm']) {
     const source = `${legacyDatabasePath}${suffix}`;
@@ -34,6 +49,7 @@ if (!fs.existsSync(databasePath) && fs.existsSync(legacyDatabasePath)) {
   }
 }
 const db = new DatabaseSync(databasePath);
+initializeEncryption(db);
 const existingInstallation = !!db
   .prepare(
     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='proxy_groups'",
@@ -513,12 +529,12 @@ function seedDatabase() {
     },
   ];
 
+  const demo =
+    (process.env.KITSUNEGATE_SEED_DEMO_NODES ??
+      process.env.RELAYDECK_SEED_DEMO_NODES) === '1';
   for (const group of groups) {
-    insertGroup(group);
-    if (
-      (process.env.KITSUNEGATE_SEED_DEMO_NODES ??
-        process.env.RELAYDECK_SEED_DEMO_NODES) === '1'
-    ) {
+    insertGroup(demo ? group : { ...group, selectedNodeId: null });
+    if (demo) {
       for (const [
         id,
         name,
@@ -627,6 +643,38 @@ const groupNodes = db.prepare(
   'SELECT * FROM proxy_nodes WHERE group_id = ? ORDER BY priority, created_at',
 );
 
+function revisionOf(config) {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(config))
+    .digest('base64url');
+}
+
+function nodeRevision(node) {
+  // Health probes update updated_at even when no configuration was edited.
+  return revisionOf([
+    node.id,
+    node.group_id,
+    node.name,
+    node.source_type,
+    node.encrypted_uri,
+    node.encrypted_config,
+    node.weight,
+    node.priority,
+    node.enabled,
+  ]);
+}
+
+function checkRevision(input, revision) {
+  if (input.revision !== undefined && input.revision !== revision)
+    throw Object.assign(
+      new Error('Configuration changed. Reopen the editor before saving.'),
+      {
+        statusCode: 409,
+      },
+    );
+}
+
 function serializeGroup(row, dashboard = false) {
   const nodes = (dashboard ? dashboardNodes : groupNodes).all(row.id);
   const enabledNodes = nodes.filter((node) => node.enabled);
@@ -635,6 +683,7 @@ function serializeGroup(row, dashboard = false) {
   ).length;
   return {
     id: row.id,
+    revision: revisionOf(row),
     name: row.name,
     regionCode: row.region_code,
     listenHost: row.listen_host,
@@ -798,6 +847,7 @@ export function createGroup(input) {
 export function updateGroup(id, input) {
   const current = db.prepare('SELECT * FROM proxy_groups WHERE id = ?').get(id);
   if (!current) throw new Error('Proxy group not found.');
+  checkRevision(input, revisionOf(current));
   const merged = {
     name: input.name ?? current.name,
     regionCode: input.regionCode ?? current.region_code,
@@ -818,7 +868,14 @@ export function updateGroup(id, input) {
     input.selectedNodeId === undefined
       ? current.selected_node_id
       : input.selectedNodeId || null;
-  if (group.mode === 'fixed' && current.mode !== 'fixed' && !selectedNodeId) {
+  if (
+    group.mode === 'fixed' &&
+    current.mode !== 'fixed' &&
+    (!selectedNodeId ||
+      !db
+        .prepare('SELECT 1 FROM proxy_nodes WHERE id=? AND group_id=?')
+        .get(selectedNodeId, id))
+  ) {
     const first = db
       .prepare(
         'SELECT id FROM proxy_nodes WHERE group_id = ? AND enabled = 1 ORDER BY priority, created_at LIMIT 1',
@@ -866,8 +923,6 @@ export function deleteGroup(id) {
     .prepare('SELECT name FROM proxy_groups WHERE id = ?')
     .get(id);
   if (!group) throw new Error('Proxy group not found.');
-  for (const row of db.prepare('SELECT id FROM proxy_nodes WHERE group_id=?').all(id))
-    probeSummaries.delete(row.id);
   db.prepare('DELETE FROM proxy_groups WHERE id = ?').run(id);
   return { id, name: group.name };
 }
@@ -914,6 +969,7 @@ export function getNodeConfig(id) {
   const sourceType = node.source_type ?? 'link';
   const result = {
     id: node.id,
+    revision: nodeRevision(node),
     name: node.name,
     weight: node.weight,
     priority: node.priority,
@@ -938,6 +994,7 @@ export function getNodeConfig(id) {
 export function updateNode(id, input) {
   const current = db.prepare('SELECT * FROM proxy_nodes WHERE id = ?').get(id);
   if (!current) throw new Error('Node not found.');
+  checkRevision(input, nodeRevision(current));
   let parsed = {
     protocol: current.protocol,
     server: current.server,
@@ -1008,7 +1065,6 @@ export function deleteNode(id) {
   db.prepare(
     'UPDATE proxy_groups SET selected_node_id=NULL WHERE selected_node_id=?',
   ).run(id);
-  probeSummaries.delete(id);
   db.prepare('DELETE FROM proxy_nodes WHERE id = ?').run(id);
   addEvent({
     groupId: node.group_id,
@@ -1021,7 +1077,31 @@ export function deleteNode(id) {
 
 const probeSummaries = new Map();
 
+// Deletion is staged and can be rejected. Only forget summaries after commit.
+export function pruneProbeSummaries(groups) {
+  if (!probeSummaries.size) return;
+  const stale = new Set(probeSummaries.keys());
+  for (const group of groups)
+    for (const node of group.nodes) stale.delete(node.id);
+  for (const id of stale) probeSummaries.delete(id);
+}
+
 export function recordNodeHealth(id, result, scheduled = false) {
+  const previous = probeSummaries.get(id);
+  db.exec('SAVEPOINT probe');
+  try {
+    const state = persistNodeHealth(id, result, scheduled);
+    db.exec('RELEASE probe');
+    return state;
+  } catch (error) {
+    if (previous) probeSummaries.set(id, previous);
+    else probeSummaries.delete(id);
+    if (db.isTransaction !== false) db.exec('ROLLBACK TO probe; RELEASE probe');
+    throw error;
+  }
+}
+
+function persistNodeHealth(id, result, scheduled) {
   const node = db
     .prepare(`
     SELECT n.*, g.fall_threshold, g.rise_threshold
@@ -1105,11 +1185,50 @@ export function recordNodeHealth(id, result, scheduled = false) {
   return { ...getNode(id), probe: result, successCount, failureCount };
 }
 
+const insertRuntimeLog = db.prepare(
+  'INSERT INTO runtime_logs (source, level, message, created_at) VALUES (?, ?, ?, ?)',
+);
+let logLevel;
+
 export function addRuntimeLog(source, level, message) {
-  if (!levelAllows(getSettings().logLevel, level)) return;
-  db.prepare(
-    'INSERT INTO runtime_logs (source, level, message, created_at) VALUES (?, ?, ?, ?)',
-  ).run(source, level, String(message).slice(0, 4000), now());
+  logLevel ??= getSettings().logLevel;
+  if (!levelAllows(logLevel, level)) return;
+  insertRuntimeLog.run(source, level, String(message).slice(0, 4000), now());
+}
+
+// Seek the few distinct sources in (source, level, created_at) instead of
+// scanning an hour of connection logs on every dashboard poll.
+const firstLogSource = db.prepare(
+  'SELECT MIN(source) AS name FROM runtime_logs',
+);
+const nextLogSource = db.prepare(
+  'SELECT MIN(source) AS name FROM runtime_logs WHERE source > ?',
+);
+const recentErrors = db.prepare(`
+  SELECT id, source, level, message, created_at AS createdAt
+  FROM runtime_logs WHERE source = ? AND level = 'error' AND created_at >= ?
+  ORDER BY created_at DESC, id DESC
+`);
+
+export function getOverviewErrors(startedAt, maintenance) {
+  const time = Date.now();
+  const since = new Date(
+    Math.max(Date.parse(startedAt), time - 3600000),
+  ).toISOString();
+  const engine = { startedAt, maintenance };
+  const candidates = [];
+  for (
+    let source = firstLogSource.get().name;
+    source !== null;
+    source = nextLogSource.get(source).name
+  ) {
+    const rows = recentErrors.iterate(source, since);
+    candidates.push(...overviewErrors(rows, engine, time));
+  }
+  candidates.sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) || b.id - a.id,
+  );
+  return candidates.slice(0, 4);
 }
 
 export function getRuntimeLogs({
@@ -1144,23 +1263,43 @@ export function getRuntimeLogs({
     .all(...values);
 }
 
-export function addTrafficSample(groupId, metrics) {
-  db.prepare(`
+const insertTrafficSample = db.prepare(`
     INSERT INTO traffic_samples (
       group_id, bytes_in, bytes_out, active_connections, total_connections,
       bytes_in_per_second, bytes_out_per_second, interval_ms, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  `);
+
+export function addTrafficSample(
+  groupId,
+  metrics,
+  timestamp = now(),
+  rates = metrics,
+) {
+  insertTrafficSample.run(
     groupId,
     metrics.bytesIn,
     metrics.bytesOut,
     metrics.activeConnections,
     metrics.totalConnections,
-    metrics.speedIn,
-    metrics.speedOut,
-    metrics.intervalMs,
-    now(),
+    rates.speedIn,
+    rates.speedOut,
+    rates.intervalMs,
+    timestamp,
   );
+}
+
+export function addTrafficSamples(samples, timestamp) {
+  if (!samples.length) return;
+  db.exec('BEGIN');
+  try {
+    for (const sample of samples)
+      addTrafficSample(sample.groupId, sample.metrics, timestamp, sample);
+    db.exec('COMMIT');
+  } catch (error) {
+    if (db.isTransaction !== false) db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 export function getTrafficTrend(range = '1h') {
@@ -1171,8 +1310,17 @@ export function getSettings() {
   return readMonitoringSettings(db);
 }
 
+export function settingsSnapshot(settings = getSettings()) {
+  return { ...settings, revision: revisionOf(settings) };
+}
+
 export function updateSettings(input) {
-  const settings = normalizeSettings(input, getSettings());
+  validateSettingsUpdate(input);
+  const current = getSettings();
+  checkRevision(input, revisionOf(current));
+  const settings = normalizeSettings(input, current);
+  // Re-read only after the synchronous savepoint or commit is complete.
+  logLevel = undefined;
   const statement = db.prepare(`
     INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
@@ -1184,27 +1332,28 @@ export function updateSettings(input) {
     type: 'settings.updated',
     message: `Monitoring settings updated: ${settings.metricsSampleIntervalSeconds}s sampling, ${settings.logLevel} log level.`,
   });
-  return settings;
+  return settingsSnapshot(settings);
 }
 
 export function cleanupMonitoringData(settings = getSettings()) {
-  pruneMonitoringHistory(db, settings);
+  return pruneMonitoringHistory(db, settings, 1000);
 }
 
+// A normal sample appends all active groups together. Bound the primary-key
+// walk; sparse or disabled groups fall back to the existing covering index.
+const latestTotals = db.prepare(`
+  SELECT bytes_in AS bytesIn, bytes_out AS bytesOut,
+    active_connections AS activeConnections, total_connections AS totalConnections
+  FROM traffic_samples WHERE id = COALESCE(
+    (SELECT id FROM traffic_samples NOT INDEXED
+     WHERE group_id = ? AND id > (SELECT MAX(id) - 128 FROM traffic_samples)
+     ORDER BY id DESC LIMIT 1),
+    (SELECT MAX(id) FROM traffic_samples WHERE group_id = ?)
+  )
+`);
+
 export function getLatestTrafficTotals(groupId) {
-  const row = db
-    .prepare(`
-    SELECT
-      bytes_in AS bytesIn,
-      bytes_out AS bytesOut,
-      active_connections AS activeConnections,
-      total_connections AS totalConnections
-    FROM traffic_samples
-    WHERE group_id = ?
-    ORDER BY id DESC
-    LIMIT 1
-  `)
-    .get(groupId);
+  const row = latestTotals.get(groupId, groupId);
   return (
     row ?? {
       bytesIn: 0,
@@ -1220,7 +1369,7 @@ export function getRoutingGroups(id) {
     ? db.prepare('SELECT * FROM proxy_groups WHERE id=?').all(id)
     : db.prepare('SELECT * FROM proxy_groups ORDER BY created_at').all();
   const nodes =
-    db.prepare(`SELECT id,name,enabled,adapter_port,priority,weight,latency_ms,health_status,last_checked_at
+    db.prepare(`SELECT id,name,enabled,adapter_port,priority,weight,latency_ms,health_status,last_checked_at,consecutive_failure
     FROM proxy_nodes WHERE group_id=? ORDER BY priority,created_at`);
   return groups.map((group) => ({
     ...group,

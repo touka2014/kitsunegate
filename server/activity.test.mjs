@@ -19,6 +19,33 @@ after(() => {
 const old = '2024-01-01T01:00:00.000Z';
 const boot = '2024-01-02T00:00:00.000Z';
 const live = '2024-01-02T02:00:00.000Z';
+test('identical in-flight activity reads share a worker without retaining old pages', async () => {
+  const input = { range: 'all', search: 'dedup-fixture' };
+  const batch = await Promise.all(
+    Array.from({ length: 6 }, () =>
+      queryActivity(databasePath, { ...input }, boot),
+    ),
+  );
+  assert.ok(batch.every((page) => page === batch[0]));
+  assert.equal(batch[0].items.length, 0);
+  const saved = db
+    .prepare(
+      "INSERT INTO runtime_logs(source,level,message,created_at) VALUES('engine','error','dedup-fixture',?)",
+    )
+    .run(live);
+  try {
+    const [all, filtered] = await Promise.all([
+      queryActivity(databasePath, input, boot),
+      queryActivity(databasePath, { ...input, level: 'info' }, boot),
+    ]);
+    assert.equal(all.items.length, 1);
+    assert.equal(filtered.items.length, 0);
+  } finally {
+    db.prepare('DELETE FROM runtime_logs WHERE id=?').run(
+      saved.lastInsertRowid,
+    );
+  }
+});
 function log(message, when, level = 'error') {
   db.prepare(
     "INSERT INTO runtime_logs(source,level,message,created_at) VALUES ('engine',?,?,?)",

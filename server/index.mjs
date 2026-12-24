@@ -5,14 +5,12 @@ import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { overviewErrors } from './monitoring.mjs';
 import { activityCleanup, queryActivity } from './activity.mjs';
 import { historyRequest } from './history.mjs';
 import { createUpdateChecker } from './component-updates.mjs';
 import { probeOptions } from './probes.mjs';
 
 import {
-  addRuntimeLog,
   createGroup,
   createNode,
   deleteGroup,
@@ -20,10 +18,10 @@ import {
   db,
   databasePath,
   getNodeConfig,
+  getOverviewErrors,
   getRuntimeLogs,
-  getSettings,
+  settingsSnapshot,
   getState,
-  getTrafficTrend,
   updateSettings,
   updateGroup,
   updateNode,
@@ -123,16 +121,15 @@ async function loadHistory(range) {
     return result;
   }
   const ttl = historyTtl.get(range);
-  if (!ttl) return getTrafficTrend(range);
+  if (!ttl)
+    throw Object.assign(new Error('Invalid history range.'), {
+      statusCode: 400,
+    });
   const cached = historyCache.get(range);
   if (cached && cached.expires > Date.now()) return cached.result;
   const entry = { expires: Infinity };
-  // Share short-range reads across tabs for at most one sampling tick.
-  const result =
-    range === '30m' || range === '1h'
-      ? Promise.resolve(getTrafficTrend(range))
-      : queryHistory(range);
-  entry.result = result
+  // Even a one-hour range can contain hundreds of thousands of readings.
+  entry.result = queryHistory(range)
     .then((result) => {
       entry.expires = Date.now() + ttl;
       return result;
@@ -157,7 +154,7 @@ async function queryHistory(range) {
 
 const checkUpdate = createUpdateChecker();
 
-const server = http.createServer(async (request, response) => {
+export const server = http.createServer(async (request, response) => {
   if (
     request.method === 'GET' &&
     ['/readyz', '/readyz?maintenance=1'].includes(request.url)
@@ -238,11 +235,10 @@ const server = http.createServer(async (request, response) => {
       const state = getState({ dashboard, events });
       const metrics = runtime.getMetrics();
       const engine = runtime.getStatus();
-      const runtimeLogs = getRuntimeLogs({ limit: 50 });
       return sendJson(response, 200, {
         ...state,
         engine,
-        overviewErrors: overviewErrors(runtimeLogs, engine),
+        overviewErrors: getOverviewErrors(serviceStartedAt, engine.maintenance),
         groups: state.groups.map((group) => ({
           ...group,
           nodes: group.nodes.map((n) => ({
@@ -271,8 +267,8 @@ const server = http.createServer(async (request, response) => {
             totalConnections: metrics[group.id]?.totalConnections ?? 0,
           },
         })),
-        settings: getSettings(),
-        runtimeLogs: events ? runtimeLogs : [],
+        settings: settingsSnapshot(),
+        runtimeLogs: events ? getRuntimeLogs({ limit: 50 }) : [],
       });
     }
     if (request.method === 'GET' && url.pathname === '/api/metrics/history') {
@@ -458,7 +454,7 @@ const server = http.createServer(async (request, response) => {
             )
           ? 400
           : 500;
-    addRuntimeLog(
+    runtime.writeLog(
       'api',
       status >= 500 ? 'error' : 'warning',
       `${request.method} ${url.pathname}：${message}`,

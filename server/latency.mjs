@@ -4,7 +4,9 @@ export function latencyChoice(group, previous, now = Date.now()) {
   const available = group.nodes.filter(
     (node) => node.enabled && node.health_status !== 'unhealthy',
   );
-  const latency = (node) => node.latency_ms ?? Infinity;
+  // An unexpected HTTP status still has an elapsed time. It cannot win.
+  const latency = (node) =>
+    node.consecutive_failure > 0 ? Infinity : (node.latency_ms ?? Infinity);
   const best = available.reduce(
     (winner, node) =>
       !winner || latency(node) < latency(winner) ? node : winner,
@@ -14,9 +16,9 @@ export function latencyChoice(group, previous, now = Date.now()) {
   const current = available.find((node) => node.id === previous?.id);
   // A single timeout clears the latest latency before the fall threshold.
   // It is neither a fresh win for a challenger nor a confirmed failure.
-  if (current?.health_status === 'healthy' && current.latency_ms == null)
+  if (current?.health_status === 'healthy' && latency(current) === Infinity)
     return { id: current.id, since: previous.since };
-  if (!current || (current.latency_ms == null && best.latency_ms != null))
+  if (!current || (latency(current) === Infinity && latency(best) !== Infinity))
     return { id: best.id, since: now };
   if (
     best === current ||

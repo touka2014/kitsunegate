@@ -24,6 +24,31 @@ function boundedInteger(value, fallback, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, parsed));
 }
 
+// Keep tolerant reads for old databases, but never coerce an invalid write
+// into a shorter retention period.
+export function validateSettingsUpdate(input) {
+  function invalid() {
+    throw Object.assign(new Error('Invalid monitoring settings.'), {
+      statusCode: 400,
+    });
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) invalid();
+  for (const [field, max] of [
+    ['metricsSampleIntervalSeconds', 60],
+    ['metricsRetentionDays', 30],
+    ['logRetentionDays', 90],
+  ]) {
+    if (!Object.hasOwn(input, field)) continue;
+    const raw = input[field];
+    const value =
+      typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+    if (!Number.isInteger(value) || value < 1 || value > max) invalid();
+  }
+  if ('logLevel' in input && !LOG_LEVELS.includes(input.logLevel)) invalid();
+  if ('uiLanguage' in input && !UI_LANGUAGES.includes(input.uiLanguage))
+    invalid();
+}
+
 export function normalizeSettings(input = {}, current = DEFAULT_SETTINGS) {
   const logLevel = LOG_LEVELS.includes(input.logLevel)
     ? input.logLevel
@@ -74,7 +99,7 @@ export function readMonitoringSettings(db) {
   return normalizeSettings(stored);
 }
 
-export function pruneMonitoringHistory(db, settings) {
+export function pruneMonitoringHistory(db, settings, batchSize) {
   const now = Date.now();
   const logThreshold = new Date(
     now - settings.logRetentionDays * 86_400_000,
@@ -82,11 +107,31 @@ export function pruneMonitoringHistory(db, settings) {
   const metricsThreshold = new Date(
     now - settings.metricsRetentionDays * 86_400_000,
   ).toISOString();
-  db.prepare('DELETE FROM runtime_logs WHERE created_at < ?').run(logThreshold);
-  db.prepare('DELETE FROM events WHERE created_at < ?').run(logThreshold);
-  db.prepare('DELETE FROM traffic_samples WHERE created_at < ?').run(
-    metricsThreshold,
-  );
+  for (const [table, threshold] of [
+    ['runtime_logs', logThreshold],
+    ['events', logThreshold],
+    ['traffic_samples', metricsThreshold],
+  ]) {
+    // Offline repairs run inside their own transaction. The supervisor yields
+    // between bounded deletes so a retention change cannot monopolize the API.
+    if (!batchSize) {
+      db.prepare('DELETE FROM ' + table + ' WHERE created_at < ?').run(
+        threshold,
+      );
+      continue;
+    }
+    const result = db
+      .prepare(
+        'DELETE FROM ' +
+          table +
+          ' WHERE id IN (SELECT id FROM ' +
+          table +
+          ' WHERE created_at < ? ORDER BY created_at LIMIT ?)',
+      )
+      .run(threshold, batchSize);
+    if (result.changes === batchSize) return true;
+  }
+  return false;
 }
 
 export function levelAllows(configuredLevel, messageLevel) {
@@ -121,16 +166,18 @@ export function advanceMonotonicCounter(previousValue, observedValue) {
 // their own persistent status, which also records recovery. Keep all logs intact.
 export function overviewErrors(logs, engine, now = Date.now()) {
   const since = Math.max(Date.parse(engine.startedAt) || 0, now - 3600000);
-  return logs
-    .filter(
-      (log) =>
-        log.level === 'error' &&
-        Date.parse(log.createdAt) >= since &&
-        !(
-          engine.maintenance &&
-          log.source === 'engine' &&
-          /^Monitoring (cleanup|backup) failed:/.test(log.message)
-        ),
+  const errors = [];
+  for (const log of logs) {
+    if (log.level !== 'error' || !(Date.parse(log.createdAt) >= since))
+      continue;
+    if (
+      engine.maintenance &&
+      log.source === 'engine' &&
+      /^Monitoring (cleanup|backup) failed:/.test(log.message)
     )
-    .slice(0, 4);
+      continue;
+    errors.push(log);
+    if (errors.length === 4) break;
+  }
+  return errors;
 }

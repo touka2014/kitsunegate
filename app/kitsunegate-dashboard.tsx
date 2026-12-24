@@ -7,6 +7,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -103,6 +104,7 @@ type ProxyNode = {
 
 export type ProxyGroup = {
   id: string;
+  revision?: string;
   name: string;
   regionCode: string;
   listenHost: string;
@@ -150,6 +152,7 @@ type RuntimeLog = {
   createdAt: string;
 };
 type AppSettings = {
+  revision?: string;
   metricsSampleIntervalSeconds: number;
   metricsRetentionDays: number;
   logLevel: 'debug' | 'info' | 'warning' | 'error';
@@ -202,6 +205,7 @@ type AppState = {
 };
 
 type GroupDraft = {
+  revision?: string;
   name: string;
   regionCode: string;
   listenHost: string;
@@ -249,6 +253,7 @@ type ManualNodeConfig = {
 };
 
 type NodeDraft = {
+  revision?: string;
   sourceType: NodeSource;
   name: string;
   weight: number;
@@ -351,6 +356,7 @@ const navItems: { id: View; label: string; icon: typeof LayoutDashboard }[] = [
 
 function toDraft(group: ProxyGroup): GroupDraft {
   return {
+    revision: group.revision,
     name: group.name,
     regionCode: group.regionCode,
     listenHost: group.listenHost,
@@ -370,6 +376,7 @@ function toDraft(group: ProxyGroup): GroupDraft {
 
 function nodePayload(draft: NodeDraft) {
   const common = {
+    revision: draft.revision,
     sourceType: draft.sourceType,
     name: draft.name,
     weight: draft.weight,
@@ -468,6 +475,9 @@ export default function KitsuneGateDashboard() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [groupSearch, setGroupSearch] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
+  const pendingWrites = useRef(new Set<string>());
+  const editorRequest = useRef(0);
+  const previewRequest = useRef(0);
   const [createOpen, setCreateOpen] = useState(false);
   const [newGroup, setNewGroup] = useState<GroupDraft>(emptyGroup);
   const [details, setDetails] = useState<{
@@ -610,36 +620,46 @@ export default function KitsuneGateDashboard() {
     ) ?? [];
 
   function openDetails(group: ProxyGroup, tab: 'nodes' | 'health' = 'nodes') {
+    editorRequest.current++;
+    previewRequest.current++;
+    setBusy((current) => (current === 'preview' ? null : current));
     setDetails({ id: group.id, open: true, tab });
     setGroupDraft(toDraft(group));
     setConfigPreview(null);
   }
 
   function closeDetails() {
+    editorRequest.current++;
+    previewRequest.current++;
+    setBusy((current) => (current === 'preview' ? null : current));
     setDetails((current) => ({ ...current, open: false }));
   }
 
-  async function mutate(
+  async function mutate<T = unknown>(
     label: string,
     path: string,
     init: RequestInit,
     success: string,
   ) {
+    const key = label + path;
+    if (pendingWrites.current.has(key)) return null;
+    pendingWrites.current.add(key);
     setBusy(label);
     try {
-      await api(path, init);
+      const result = await api<T>(path, init);
       await loadState();
       toast.add({ title: success, type: 'success' });
-      return true;
+      return result;
     } catch (error) {
       toast.add({
         title: '操作失败',
         description: error instanceof Error ? error.message : '未知错误',
         type: 'error',
       });
-      return false;
+      return null;
     } finally {
-      setBusy(null);
+      pendingWrites.current.delete(key);
+      setBusy((current) => (current === label ? null : current));
     }
   }
 
@@ -666,14 +686,23 @@ export default function KitsuneGateDashboard() {
       selectedNodeId:
         groupDraft.mode === 'fixed' ? fixedNodeId : rememberedNodeId,
     };
-    const ok = await mutate(
+    const saved = await mutate<ProxyGroup>(
       'save-group',
       `/groups/${selectedGroup.id}`,
       { method: 'PUT', body: JSON.stringify(updatedDraft) },
       '代理组设置已保存',
     );
-    if (ok)
-      setGroupDraft((draft) => (draft === groupDraft ? updatedDraft : draft));
+    if (saved)
+      setGroupDraft((draft) => {
+        if (draft === groupDraft) return toDraft(saved);
+        if (
+          draft &&
+          groupDraft.revision &&
+          draft.revision === groupDraft.revision
+        )
+          return { ...draft, revision: saved.revision };
+        return draft;
+      });
   }
 
   async function deleteGroup(group: ProxyGroup) {
@@ -775,11 +804,13 @@ export default function KitsuneGateDashboard() {
   }
 
   async function openEditNode(node: ProxyNode) {
+    const request = ++editorRequest.current;
     setBusy(`edit-${node.id}`);
     try {
       const config = await api<Partial<NodeDraft> & { sourceType: NodeSource }>(
         `/nodes/${node.id}/config`,
       );
+      if (request !== editorRequest.current) return;
       setNodeDraft({
         ...emptyNode,
         ...config,
@@ -790,13 +821,14 @@ export default function KitsuneGateDashboard() {
       setEditNodeId(node.id);
       setEditNodeOpen(true);
     } catch (error) {
+      if (request !== editorRequest.current) return;
       toast.add({
         title: '无法读取节点配置',
         description: error instanceof Error ? error.message : '未知错误',
         type: 'error',
       });
     } finally {
-      setBusy(null);
+      setBusy((current) => (current === `edit-${node.id}` ? null : current));
     }
   }
 
@@ -816,17 +848,23 @@ export default function KitsuneGateDashboard() {
   }
 
   async function loadPreview() {
+    const request = ++previewRequest.current;
     setBusy('preview');
     try {
-      setConfigPreview(await api('/engine/preview'));
+      const config = await api<{ haproxy: string; xray: string }>(
+        '/engine/preview',
+      );
+      if (request === previewRequest.current) setConfigPreview(config);
     } catch (error) {
+      if (request !== previewRequest.current) return;
       toast.add({
         title: '配置生成失败',
         description: error instanceof Error ? error.message : '未知错误',
         type: 'error',
       });
     } finally {
-      setBusy(null);
+      if (request === previewRequest.current)
+        setBusy((current) => (current === 'preview' ? null : current));
     }
   }
 
@@ -1212,6 +1250,7 @@ export default function KitsuneGateDashboard() {
                       <Button
                         size="sm"
                         onClick={() => {
+                          editorRequest.current++;
                           setNodeDraft(emptyNode);
                           setAddNodeOpen(true);
                         }}

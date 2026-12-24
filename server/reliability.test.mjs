@@ -84,6 +84,61 @@ test('route handoff waits for a ready replacement before disabling the old route
   assert.deepEqual(commands, ['enable server pool_test/new', 'show stat', 'disable server pool_test/old']);
 });
 
+test('an already failed route is disabled even while the replacement is DOWN', async () => {
+  const r = new runtime.constructor();
+  r.status = 'running';
+  r.useHAProxy = true;
+  r.generation = {};
+  r.selectedByGroup.set('pool', { id: 'old', since: 0 });
+  r.groups = () => [
+    {
+      id: 'pool',
+      enabled: true,
+      mode: 'latency_best',
+      nodes: [
+        { id: 'old', enabled: true, health_status: 'unhealthy' },
+        { id: 'new', enabled: true, health_status: 'healthy', latency_ms: 50 },
+      ],
+    },
+  ];
+  const commands = [];
+  r.haproxyCommand = async (command) => {
+    commands.push(command);
+    return command === 'show stat'
+      ? '# pxname,svname,status\npool_pool,new,DOWN\n'
+      : '';
+  };
+  await r.syncRoutes('pool');
+  assert.ok(commands.includes('disable server pool_pool/old'));
+  assert.ok(commands.includes('enable server pool_pool/new'));
+  assert.notEqual(r.selectedByGroup.get('pool')?.id, 'new');
+});
+
+test('all settled nodes get a route sync even if a sibling fails to persist', async () => {
+  const r = new runtime.constructor();
+  let completed = false,
+    synced = false;
+  r.groups = () => [
+    {
+      id: 'pool',
+      nodes: [
+        { id: 'a', enabled: true },
+        { id: 'b', enabled: true },
+      ],
+    },
+  ];
+  r.testNode = async (id) => {
+    if (id === 'a') throw new Error('fixture write error');
+    await new Promise((resolve) => setImmediate(resolve));
+    completed = true;
+  };
+  r.syncRoutes = async () => {
+    synced = completed;
+  };
+  await assert.rejects(r.testGroup('pool'), /fixture write error/);
+  assert.equal(synced, true);
+});
+
 test('unusable links are rejected before insertion, including disabled links', () => {
   const count = getState().groups[0].nodes.length;
   assert.throws(

@@ -41,6 +41,42 @@ test('latency selection requires fresh consecutive wins and dwell, with immediat
   assert.equal(latencyChoice(g, choice), null);
 });
 
+test('selection stays within eligible nodes and initial ranking ignores failed samples', () => {
+  let seed = 20261216;
+  const pick = (n) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return Math.floor((seed / 4294967296) * n);
+  };
+  for (let i = 0; i < 10000; i++) {
+    const nodes = Array.from({ length: pick(12) }, (_, id) => ({
+      id: String(id),
+      enabled: !!pick(2),
+      health_status: ['unknown', 'healthy', 'unhealthy'][pick(3)],
+      consecutive_failure: pick(2),
+      latency_ms: pick(3) ? pick(1000) : null,
+      last_checked_at: '1',
+    }));
+    const eligible = nodes.filter(
+      (n) => n.enabled && n.health_status !== 'unhealthy',
+    );
+    const group = { nodes, latency_tolerance: 100 };
+    const selected = latencyChoice(
+      group,
+      { id: String(pick(12)), since: 0 },
+      65000,
+    );
+    if (!eligible.length) assert.equal(selected, null);
+    else assert.ok(eligible.some((n) => n.id === selected.id));
+    const ranked = eligible.filter(
+      (n) => !n.consecutive_failure && n.latency_ms !== null,
+    );
+    if (ranked.length) {
+      ranked.sort((a, b) => a.latency_ms - b.latency_ms);
+      assert.equal(latencyChoice(group, null).id, ranked[0].id);
+    }
+  }
+});
+
 test('an isolated timeout does not bypass the fall threshold or dwell time', () => {
   const g = group();
   const [active, alternate] = g.nodes;
@@ -57,4 +93,25 @@ test('latency listeners initially serve only the chosen node, independent of fix
   const config = renderHAProxyConfig([group()]);
   assert.match(config, /server slow .* disabled/);
   assert.doesNotMatch(config, /server fast .* (disabled|backup)/);
+});
+
+test('a fast HTTP failure breaks a winning streak without bypassing the fall threshold', () => {
+  const g = group();
+  const [current, candidate] = g.nodes;
+  current.health_status = candidate.health_status = 'healthy';
+  let choice = latencyChoice(g, { id: current.id, since: 0 }, 80000);
+  candidate.consecutive_failure = 1;
+  candidate.latency_ms = 5;
+  candidate.last_checked_at = '2';
+  choice = latencyChoice(g, choice, 90000);
+  assert.deepEqual(choice, { id: current.id, since: 0 });
+  candidate.consecutive_failure = 0;
+  candidate.last_checked_at = '3';
+  choice = latencyChoice(g, choice, 100000);
+  assert.equal(choice.id, current.id);
+  current.consecutive_failure = 1;
+  candidate.last_checked_at = '4';
+  assert.equal(latencyChoice(g, choice, 110000).id, current.id);
+  current.health_status = 'unhealthy';
+  assert.equal(latencyChoice(g, choice, 110000).id, candidate.id);
 });

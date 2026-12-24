@@ -225,6 +225,16 @@ function decode64(s) {
   return Buffer.from(s, 'base64url').toString('utf8');
 }
 
+function decodeSharePart(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw Object.assign(new Error('Invalid share-link encoding.'), {
+      statusCode: 400,
+    });
+  }
+}
+
 export function parseShareLink(value) {
   let uri = text(value);
   if (/^[a-z0-9]+\\:\/\//i.test(uri))
@@ -273,7 +283,7 @@ export function parseShareLink(value) {
       const auth = !payload.includes('@')
         ? user
         : user.includes(':') || /%3a/i.test(user)
-          ? decodeURIComponent(user)
+          ? decodeSharePart(user)
           : decode64(user);
       const sep = auth.indexOf(':');
       if (sep <= 0) throw new Error('Invalid Shadowsocks credentials.');
@@ -299,8 +309,8 @@ export function parseShareLink(value) {
       throw new Error(
         'Unsupported share-link extension. Import its native Xray outbound JSON.',
       );
-    const user = decodeURIComponent(url.username);
-    const pass = decodeURIComponent(url.password);
+    const user = decodeSharePart(url.username);
+    const pass = decodeSharePart(url.password);
     config = {
       protocol,
       server: url.hostname,
@@ -351,7 +361,7 @@ export function parseShareLink(value) {
         if (p.has(key)) extra[key] = p.get(key);
       config.xhttpExtra = extra;
     }
-    label = decodeURIComponent(url.hash.slice(1));
+    label = decodeSharePart(url.hash.slice(1));
   }
   return { config: normalizeManualConfig(config), label: text(label), uri };
 }

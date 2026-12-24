@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { backup, DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
+import { copySnapshot } from '../server/sqlite-snapshot.mjs';
 import {
   pruneMonitoringHistory,
   readMonitoringSettings,
@@ -22,10 +23,7 @@ const copy = path.join(work, 'snapshot.db');
 try {
   const source = new DatabaseSync(sourcePath, { readOnly: true });
   try {
-    // Pin a WAL snapshot so incoming samples cannot restart a long backup.
-    source.exec('BEGIN');
-    source.prepare('SELECT count(*) FROM sqlite_schema').get();
-    await backup(source, copy);
+    await copySnapshot(source, copy);
   } finally {
     source.close();
   }
